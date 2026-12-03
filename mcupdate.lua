@@ -5,14 +5,17 @@
 --   controller: rel = mcupdate.release(sec, dir)    built once at start
 --               mcupdate.offer(rel[kind])            manifest for a device
 --               mcupdate.chunk(rel[kind], file, i)   one piece of a file
---   device:     u = mcupdate.client{ sec, kind, dir, send }
---               hello carries u.version; u.handle(msg), u.onTimer(id),
+--   device:     u = mcupdate.client({ sec = .., kind = .., dir = .., send = fn })
+--               hello carries u.version and u.bad (rolled back version);
+--               u.handle(msg) -> true for update messages, u.onTimer(id),
+--               u.resume() after a wait that lost timers,
 --               u.state ("idle" | "downloading" | "ready"), u.apply(),
 --               u.confirm() once the program runs fine
 --
 -- The device pulls one chunk at a time. Every message is signed with the
 -- device's own key, every file is checked against the SHA-256 in the signed
--- manifest, and only the files of the device's own kind can be written.
+-- manifest, and only plain program names (mc<name>.lua, never startup.lua or
+-- mcboot.lua) can be written.
 -- Before replacing anything the old files are kept as .bak; mcboot.lua
 -- (startup.lua) restores them if the new version doesn't confirm itself
 -- within two boots, and that version is then refused (mcupdate.bad).
@@ -24,9 +27,10 @@ M.PENDING = "mcupdate.pending"   -- { ver, boots, files } while unconfirmed
 M.BAD     = "mcupdate.bad"       -- version that was rolled back
 
 M.KINDS = {
-  display  = { "mcdisplay.lua", "mcsecure.lua", "mcupdate.lua" },
-  terminal = { "mcterminal.lua", "mcsecure.lua", "mcupdate.lua" },
-  pocket   = { "mcpocket.lua", "mcmenu.lua", "mcsecure.lua", "mcupdate.lua" },
+  display  = { "mcdisplay.lua", "mcsecure.lua", "mcdevice.lua", "mcupdate.lua" },
+  terminal = { "mcterminal.lua", "mcsecure.lua", "mcdevice.lua", "mcupdate.lua" },
+  pocket   = { "mcpocket.lua", "mcmenu.lua", "mcsecure.lua", "mcdevice.lua",
+               "mcupdate.lua" },
 }
 
 local function readFile(path)
@@ -116,8 +120,11 @@ end
 -- o = { sec, kind, dir, send = function(msg) -> bool }
 function M.client(o)
   local sec, dir = o.sec, o.dir or ""
-  local allowed = {}
-  for _, n in ipairs(M.KINDS[o.kind]) do allowed[n] = true end
+  -- Any plain program file in this folder, so a release can add new files.
+  -- Never startup.lua or mcboot.lua: the rollback path must stay intact.
+  local function allowed(n)
+    return n:match("^mc%w+%.lua$") ~= nil and n ~= "mcboot.lua"
+  end
 
   local c = { state = "idle", version = M.localVersion(sec, o.kind, dir) }
   local bad = readFile(fs.combine(dir, M.BAD))
@@ -137,7 +144,7 @@ function M.client(o)
     if type(m.ver) ~= "string" or type(m.files) ~= "table" or #m.files < 1 then return false end
     local seen = {}
     for _, f in ipairs(m.files) do
-      if type(f) ~= "table" or type(f.name) ~= "string" or not allowed[f.name] or seen[f.name]
+      if type(f) ~= "table" or type(f.name) ~= "string" or not allowed(f.name) or seen[f.name]
           or type(f.hash) ~= "string" or type(f.size) ~= "number"
           or type(f.chunks) ~= "number" or f.chunks < 1 or f.chunks > 100 then
         return false
@@ -197,16 +204,6 @@ function M.client(o)
   -- The send may have been swallowed (e.g. by a password prompt)
   function c.resume()
     if c.state == "downloading" then request() end
-  end
-
-  function c.progress()
-    if c.state ~= "downloading" then return c.state == "ready" and 100 or 0 end
-    local total, done = 0, 0
-    for k, f in ipairs(offer.files) do
-      total = total + f.chunks
-      if k < fi then done = done + f.chunks elseif k == fi then done = done + ci - 1 end
-    end
-    return math.floor(done * 100 / total)
   end
 
   -- Replace the files (old ones kept as .bak) and restart

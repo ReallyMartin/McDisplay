@@ -3,32 +3,36 @@
 --
 -- Pairing disk (one program + a key): put it into a disk drive next to a
 -- NEW display or order terminal computer and turn the computer on (or type
--- `disk/startup`). It installs the program and starts it; the program takes
--- the key from the disk (erasing it there) and switches off booting from
--- disks.
+-- `disk/startup`). It installs the program, moves the key from the disk to
+-- the computer and starts the program, which switches off booting from
+-- disks. On an already paired computer (stop it first with Ctrl+T and the
+-- admin password, then `disk/startup`) it replaces the old pairing - the
+-- controller made the old key invalid when it wrote this disk.
 --
 -- Update disk (all programs, no key; Setup -> Device updates -> Make update
--- disk): on a computer that is already paired, stop the program with Ctrl+T
--- and the admin password, then type `disk/startup`. It updates the program
--- that is installed (terminal or display) and keeps the pairing. Needed once
--- for devices from before automatic updates.
+-- disk): on a paired computer, stop the program with Ctrl+T and the admin
+-- password, then type `disk/startup`. It updates the program that is
+-- installed (terminal or display) and keeps the pairing.
+
+local KEY_FILE = "mcdisplay.key"
+local PROGRAMS = { "mcdisplay", "mcterminal" }
 
 local diskDir = fs.getDir(shell.getRunningProgram())
-local paired = fs.exists("mcdisplay.key")
-
 local function onDisk(name) return fs.exists(fs.combine(diskDir, name)) end
+local diskKey = onDisk(KEY_FILE)
+local paired = fs.exists(KEY_FILE)
 
 term.setBackgroundColor(colors.black)
 term.setTextColor(colors.white)
 term.clear()
 term.setCursorPos(1, 1)
 
--- Which program: an already-paired computer keeps what it is
+-- Which program: a pairing disk decides; an update disk keeps what is here
 local PROGRAM
-if paired then
-  PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or "mcdisplay"
-elseif onDisk("mcdisplay.key") then
+if diskKey then
   PROGRAM = onDisk("mcterminal.lua") and "mcterminal" or "mcdisplay"
+elseif paired then
+  PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or "mcdisplay"
 else
   printError("This disk has no pairing key. For a new device, make a")
   printError("pairing disk on the controller ('+ Pair' / '+ Terminal').")
@@ -36,10 +40,10 @@ else
 end
 local KIND = PROGRAM == "mcterminal" and "Terminal" or "Display"
 
-print("McDisplay - " .. KIND:lower() .. (paired and " update" or " setup") .. " from disk")
+print("McDisplay - " .. KIND:lower() .. (diskKey and " pairing" or " update") .. " from disk")
 print()
 
-local FILES = { PROGRAM .. ".lua", "mcsecure.lua" }
+local FILES = { PROGRAM .. ".lua", "mcsecure.lua", "mcdevice.lua" }
 for _, optional in ipairs({ "mcupdate.lua", "mcboot.lua" }) do
   if onDisk(optional) then FILES[#FILES + 1] = optional end
 end
@@ -54,9 +58,24 @@ for _, name in ipairs(FILES) do
   fs.copy(fs.combine(diskDir, name), name)
   print("Installed " .. name)
 end
+-- A computer reused as the other kind must not start the old program
+for _, other in ipairs(PROGRAMS) do
+  if other ~= PROGRAM and fs.exists(other .. ".lua") then
+    fs.delete(other .. ".lua")
+    print("Removed " .. other .. ".lua")
+  end
+end
 -- A fresh start: no half-finished automatic update
 for _, name in ipairs({ "mcupdate.pending", "mcupdate.bad" }) do
   if fs.exists(name) then fs.delete(name) end
+end
+
+-- The key moves from the disk to this computer (never left on the disk)
+if diskKey then
+  if fs.exists(KEY_FILE) then fs.delete(KEY_FILE) end
+  fs.copy(fs.combine(diskDir, KEY_FILE), KEY_FILE)
+  fs.delete(fs.combine(diskDir, KEY_FILE))
+  print(paired and "Paired again (new key)." or "Paired.")
 end
 
 -- Start the program on every boot (mcboot.lua also rolls back bad updates)
@@ -77,14 +96,6 @@ if not os.getComputerLabel() then
 end
 
 print()
-if paired then
-  print("Updated. The pairing was kept; take the disk out.")
-  print("Starting in 3 seconds...")
-  sleep(3)
-else
-  print("Starting. It takes the key from the disk;")
-  print("remove the disk afterwards.")
-  sleep(2)
-end
-
+print("Done - take the disk out. Starting in 3 seconds...")
+sleep(3)
 shell.run(PROGRAM)

@@ -20,7 +20,7 @@ local STALE     = 45       -- no snapshot for this long = "no connection"
 local IDLE_LOCK = 120      -- lock after this many seconds without input
 local REPLY_WAIT = 3       -- seconds to wait for the controller's answer
 
-local dir = fs.getDir(shell.getRunningProgram())
+local DIR = fs.getDir(shell.getRunningProgram())
 
 local function stop(msg)
   term.setBackgroundColor(colors.black)
@@ -32,23 +32,32 @@ local function stop(msg)
 end
 
 -- The stored key is encrypted, so a fault here exposes nothing: just stop
-local okSec, sec = pcall(dofile, fs.combine(dir, "mcsecure.lua"))
-if not okSec then return stop("mcsecure.lua missing or broken: " .. tostring(sec)) end
-local okMenu, menu = pcall(dofile, fs.combine(dir, "mcmenu.lua"))
-if not okMenu then return stop("mcmenu.lua missing or broken: " .. tostring(menu)) end
+local function loadModule(name)
+  local ok, mod = pcall(dofile, fs.combine(DIR, name))
+  if not ok then stop(name .. " missing or broken: " .. tostring(mod)) end
+  return ok and mod or nil
+end
+local dev = loadModule("mcdevice.lua");  if not dev then return end
+local sec = loadModule("mcsecure.lua");  if not sec then return end
+local menu = loadModule("mcmenu.lua");   if not menu then return end
 if not pocket or not term.isColor() then
   return stop("This needs an advanced pocket computer.")
 end
--- Automatic updates (optional: without mcupdate.lua the pocket just works)
-local okUpd, upd = pcall(dofile, fs.combine(dir, "mcupdate.lua"))
-if not okUpd then upd = nil end
-
-local pair
-if fs.exists(KEY_FILE) then
-  local f = fs.open(KEY_FILE, "r")
-  pair = textutils.unserialize(f.readAll())
-  f.close()
+-- Automatic updates. Without mcupdate.lua the pocket still works, but a
+-- pending (unconfirmed) update must not survive that: restart so mcboot
+-- rolls it back.
+local okUpd, upd = pcall(dofile, fs.combine(DIR, "mcupdate.lua"))
+if not okUpd then
+  if fs.exists("mcupdate.pending") then
+    stop("mcupdate.lua broken: " .. tostring(upd))
+    print("Restarting in 5 seconds...")
+    sleep(5)
+    os.reboot()
+  end
+  upd = nil
 end
+
+local pair = dev.readTable(KEY_FILE)
 if type(pair) ~= "table" or type(pair.name) ~= "string"
     or type(pair.controllerId) ~= "number" or type(pair.wrapped) ~= "table" then
   return stop("Not paired. Put this pocket into the controller's disk drive and choose "
@@ -58,36 +67,32 @@ end
 ---------------------------------------------------------------------------
 -- State
 ---------------------------------------------------------------------------
-local KEY = nil          -- decrypted key, only while unlocked
+-- Signed channel; its key is only set while unlocked
+local link = dev.channel({
+  sec = sec, name = pair.name, peer = pair.controllerId,
+  outDir = "p2c", inDir = "c2p", protocol = PROTOCOL,
+})
 local snap = nil         -- last snapshot from the controller
 local lastSnap = 0       -- when it arrived
-local lastSeq = 0        -- highest message number accepted from the controller
 local modemName = nil
-local results = {}       -- request id -> result message
+local results = {}       -- request id -> result message (only while awaited)
+local waiting = {}       -- request ids a UI action is waiting for
 local reqCounter = 0
 
 local function openModem()
-  local m = peripheral.find("modem", function(_, p) return p.isWireless() end)
-  modemName = m and peripheral.getName(m) or nil
-  if modemName then rednet.open(modemName) end
+  modemName = dev.openModem()
   return modemName ~= nil
 end
 
-local function send(msg)
-  if KEY and modemName then
-    rednet.send(pair.controllerId, sec.seal(KEY, pair.name, "p2c", msg), PROTOCOL)
-    return true
-  end
-  return false
-end
+local send = link.send
 
 local function connected()
   return snap ~= nil and os.epoch("utc") - lastSnap < STALE * 1000
 end
 
-local updater, confirmed = nil, false
+local updater = nil
 if upd then
-  local ok, u = pcall(upd.client, { sec = sec, kind = "pocket", dir = dir, send = send })
+  local ok, u = pcall(upd.client, { sec = sec, kind = "pocket", dir = DIR, send = send })
   if ok then updater = u end
 end
 
@@ -130,14 +135,16 @@ local store = {
     if not send({ type = "action", req = id, action = action, args = args }) then
       return false, "Locked - not saved"
     end
+    waiting[id] = true
     local timer = os.startTimer(REPLY_WAIT)
     while true do
       local ev, a = os.pullEvent()
       if ev == "mcp_result" and a == id then
         local r = results[id]
-        results[id] = nil
+        results[id], waiting[id] = nil, nil
         return r.ok == true, r.err, r.info
       elseif ev == "timer" and a == timer then
+        waiting[id] = nil
         return false, "No connection - not saved"
       end
     end
@@ -152,28 +159,29 @@ local function netLoop()
   while true do
     if not modemName then
       os.queueEvent("mc_redraw")
+      -- This wait throws other events away, timers included
       repeat local ev = os.pullEvent() until ev == "peripheral"
-      if openModem() then sendHello() end
+      if openModem() then
+        sendHello()
+        helloTimer = os.startTimer(HELLO)
+        if updater then updater.resume() end
+      end
       os.queueEvent("mc_redraw")
     else
       local ev, a, env, proto = os.pullEvent()
-      if ev == "rednet_message" and proto == PROTOCOL and a == pair.controllerId
-          and KEY and type(env) == "table" and env.name == pair.name then
-        local msg = sec.open(KEY, env, "c2p", lastSeq)
-        if msg then
-          lastSeq = msg.seq
-          if updater and updater.handle(msg) then
-            if updater.state == "ready" then os.queueEvent("mc_redraw") end
-          elseif msg.type == "snapshot" and type(msg.db) == "table" then
-            snap, lastSnap = msg, os.epoch("utc")
-            -- Unlocked and talking to the controller: this version works
-            if updater and not confirmed then updater.confirm(); confirmed = true end
-            noteNewOrders(msg.orders)
-            os.queueEvent("mc_redraw")
-          elseif msg.type == "result" and type(msg.req) == "number" then
-            results[msg.req] = msg
-            os.queueEvent("mcp_result", msg.req)
-          end
+      if ev == "rednet_message" then
+        local msg = link.receive(a, env, proto)
+        if not msg then
+          -- not for us, locked, or not signed by the controller: ignored
+        elseif updater and updater.handle(msg) then
+          if updater.state == "ready" then os.queueEvent("mc_redraw") end
+        elseif msg.type == "snapshot" and type(msg.db) == "table" then
+          snap, lastSnap = msg, os.epoch("utc")
+          noteNewOrders(msg.orders)
+          os.queueEvent("mc_redraw")
+        elseif msg.type == "result" and type(msg.req) == "number" and waiting[msg.req] then
+          results[msg.req] = msg
+          os.queueEvent("mcp_result", msg.req)
         end
       elseif ev == "timer" and updater and updater.onTimer(a) then
         -- an update chunk did not arrive: retried or given up
@@ -182,6 +190,7 @@ local function netLoop()
         helloTimer = os.startTimer(HELLO)
       elseif ev == "mcp_unlocked" then
         sendHello()
+        if updater then updater.resume() end
       elseif ev == "peripheral_detach" and a == modemName then
         modemName = nil
       end
@@ -198,11 +207,13 @@ local function unlock()
   -- A downloaded update is installed when the pocket locks
   if updater and updater.state == "ready" then
     ui.blankScreen("Pocket - Updating", { "Installing an update from the controller..." })
-    KEY = nil
+    link.key = nil
     updater.apply()
   end
+  -- Reaching the lock screen means this version works (see mcboot.lua)
+  if updater then updater.confirm() end
   -- Forget everything while locked
-  KEY, snap, seenOrders = nil, nil, nil
+  link.key, snap, seenOrders = nil, nil, nil
   local note = ""
   while true do
     ui.blankScreen("Pocket - Locked", {
@@ -216,7 +227,7 @@ local function unlock()
     ui.busy("Checking...")
     local key = sec.unwrapKey(pair.wrapped, pw)
     if key then
-      KEY, failDelay, lastSeq = key, 2, 0
+      link.key, failDelay = key, 2
       os.queueEvent("mcp_unlocked")
       return
     end
@@ -235,12 +246,12 @@ ui = menu.newUI(store, {
   statusBar = function()
     if not modemName then return "No ender modem" end
     if not connected() then return "No connection" end
-    if updater and updater.state == "ready" then return "Update ready - installs on [Lock]" end
+    if updater and updater.state == "ready" then return "Update: installs on [Lock]" end
     if snap.rejected and snap.rejected > 0 then return snap.rejected .. " rejected msgs" end
   end,
   settingsRows = function(u)
     return { { text = "Quit", fg = colors.orange, onClick = function()
-      local pw = u.prompt("Password to quit", "", "*")
+      local pw = u.prompt("Password", "", "*")
       u.busy("Checking...")
       if sec.unwrapKey(pair.wrapped, pw) then u.quit = true else u.status = "Wrong password" end
     end } }
@@ -254,6 +265,6 @@ end
 
 openModem()
 local ok, err = pcall(parallel.waitForAny, netLoop, uiLoop)
-KEY = nil
+link.key = nil
 stop(not ok and ("mcpocket crashed: " .. tostring(err)) or nil)
 if ok then print("Pocket remote stopped. Run 'mcpocket' to start it again.") end

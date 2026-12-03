@@ -1,6 +1,7 @@
 -- mcsecure.lua
--- Shared security helpers for mccontrol.lua and mcdisplay.lua.
--- Copy this file onto every computer, next to the program.
+-- Shared security helpers for every McDisplay program (controller,
+-- displays, order terminals, pockets). The installer and pairing put it
+-- next to each program.
 --
 --   sha256, hmac (HMAC-SHA256), pbkdf2 (PBKDF2-HMAC-SHA256),
 --   randomBytes, equals (constant time), toHex/fromHex,
@@ -258,9 +259,10 @@ end
 ---------------------------------------------------------------------------
 -- Signed messages
 --
--- Envelope: { v = 1, name = <display name>, body = <serialized table>,
+-- Envelope: { v = 1, name = <device name>, body = <serialized table>,
 --             mac = hex(HMAC(key, name .. "|" .. body)) }
--- The body holds `dir` ("c2d" controller->display, "d2c" display->controller)
+-- The body holds `dir` ("c2d" controller->display/terminal, "d2c" back,
+-- "c2p" controller->pocket, "p2c" back)
 -- and `seq`, a number that only grows and stays close to the current time.
 -- Receivers drop anything with a bad MAC, the wrong direction, a seq not
 -- above the last one seen, or a seq more than 60 s away from now.

@@ -15,6 +15,7 @@ local FILES = {
   "mccontrol.lua",   -- the control program
   "mcmenu.lua",      -- menu editor + data actions (controller and pocket)
   "mcsecure.lua",    -- signatures, passwords (everyone)
+  "mcdevice.lua",    -- shared helpers: files, modem, pairing (everyone)
   "mcdisplay.lua",   -- display program (copied onto pairing disks)
   "mcterminal.lua",  -- order terminal program (copied onto pairing disks)
   "mcdisk.lua",      -- display/terminal installer (startup.lua on pairing disks)

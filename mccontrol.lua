@@ -57,64 +57,46 @@ local HISTORY_SIZE   = 50      -- finished orders kept
 local PROGRAM_DIR = fs.getDir(shell.getRunningProgram())
 local function programFile(name) return fs.combine(PROGRAM_DIR, name) end
 
-local function readTable(path)
-  if not fs.exists(path) then return nil end
-  local f = fs.open(path, "r")
-  if not f then return nil end
-  local data = textutils.unserialize(f.readAll())
-  f.close()
-  return type(data) == "table" and data or nil
-end
-
-local function writeTable(path, data)
-  local tmp = path .. ".tmp"
-  local f = fs.open(tmp, "w")
-  f.write(textutils.serialize(data))
-  f.close()
-  if fs.exists(path) then fs.delete(path) end
-  fs.move(tmp, path)
-end
-
-local function clearScreen()
-  term.setBackgroundColor(colors.black)
-  term.setTextColor(colors.white)
-  term.clear()
-  term.setCursorPos(1, 1)
-end
-
-local function restartAfter(msg)
-  clearScreen()
-  printError(msg)
-  print("Restarting in 15 seconds...")
-  sleep(15)
-  os.reboot()
-end
-
--- Is there anything to protect yet? (true when unsure)
+-- Is there anything to protect yet? (true when unsure; works without modules)
 local function passwordWasSet()
   if fs.exists(AUTH_FILE) then return true end
   if not fs.exists(DB_FILE) then return false end
-  local d = readTable(DB_FILE)
-  return d == nil or d.admin ~= nil
+  local f = fs.open(DB_FILE, "r")
+  if not f then return true end
+  local d = textutils.unserialize(f.readAll())
+  f.close()
+  return type(d) ~= "table" or d.admin ~= nil
+end
+
+-- A required module is missing: with a password set that is treated as
+-- tampering (restart, never a shell); before the first start, just stop
+local function moduleMissing(what, err)
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setCursorPos(1, 1)
+  printError(what .. " missing or broken: " .. tostring(err))
+  if passwordWasSet() then
+    print("Restarting in 15 seconds...")
+    sleep(15)
+    os.reboot()
+  end
+  os.pullEvent = oldPullEvent
 end
 
 ---------------------------------------------------------------------------
--- Security module
+-- Shared helpers and security module
 ---------------------------------------------------------------------------
+local okDev, dev = pcall(dofile, programFile("mcdevice.lua"))
+if not okDev then return moduleMissing("mcdevice.lua", dev) end
 local okSec, sec = pcall(dofile, programFile("mcsecure.lua"))
-if not okSec then
-  if passwordWasSet() then
-    -- Can't check a password without it: treat as tampering, never a shell
-    restartAfter("Security module missing or broken: " .. tostring(sec))
-  end
-  clearScreen()
-  printError("mcsecure.lua missing or broken: " .. tostring(sec))
-  os.pullEvent = oldPullEvent
-  return
-end
+if not okSec then return moduleMissing("mcsecure.lua", sec) end
+
+local readTable, writeTable = dev.readTable, dev.writeTable
+local clearScreen, restartAfter = dev.clearScreen, dev.restartAfter
 
 -- Fault screen: shows a problem; Enter/Ctrl+T opens the shell only with the
--- admin password. Returns "retry" (a peripheral changed) or "shell".
+-- admin password (or freely if none was ever set). Returns "retry" (a
+-- peripheral changed) or "shell".
 local function faultScreen(problem)
   local delay = 2
   while true do
@@ -128,6 +110,7 @@ local function faultScreen(problem)
     local ev, a = os.pullEventRaw()
     if ev == "peripheral" or ev == "peripheral_detach" then return "retry" end
     if (ev == "key" and a == keys.enter) or ev == "terminate" then
+      if not passwordWasSet() then return "shell" end
       local admin = readTable(AUTH_FILE) or (readTable(DB_FILE) or {}).admin
       write("Admin password: ")
       local pw = read("*")
@@ -210,9 +193,7 @@ local function main()
   local function today() return os.date("%Y-%m-%d") end
 
   local function loadOrders()
-    if not fs.exists(ORDERS_FILE) and fs.exists(ORDERS_FILE .. ".tmp") then
-      fs.move(ORDERS_FILE .. ".tmp", ORDERS_FILE)
-    end
+    dev.recover(ORDERS_FILE)
     local o = readTable(ORDERS_FILE) or {}
     o.nextNo     = tonumber(o.nextNo) or 1
     o.open       = type(o.open) == "table" and o.open or {}
@@ -249,15 +230,26 @@ local function main()
     if sp then pcall(sp.playNote, "bell", 3, 20) end
   end
 
-  local lastOrderAt, lastReq = {}, {}  -- per source (terminal or register)
+  local lastOrderAt = {}  -- per source (terminal or register)
+
+  -- An order already stored for this request (a resend after a lost reply,
+  -- also across a controller restart)
+  local function findByReq(source, req)
+    for _, list in ipairs({ orders.open, orders.history }) do
+      for i = 1, math.min(#list, HISTORY_SIZE) do
+        local o = list[i]
+        if o.req == req and o.terminal == source then return o end
+      end
+    end
+  end
 
   -- Check and record an order. `avail` maps item id -> item that may be
   -- ordered; names and prices come from there, never from the message.
   -- `o` = { items = {{id, qty}}, total, req }. Returns true, number | false, reason
   local function addOrder(source, avail, o, minGap)
-    local prev = lastReq[source]
-    if prev and prev.req == o.req then return true, prev.no end  -- resent: same order
     if type(o.req) ~= "number" or type(o.items) ~= "table" then return false, "Bad order" end
+    local prev = findByReq(source, o.req)
+    if prev then return true, prev.no end  -- resent: same order
     if #orders.open >= MAX_OPEN then return false, "Too many open orders - please wait" end
     local now = os.epoch("utc")
     if minGap and lastOrderAt[source] and now - lastOrderAt[source] < minGap * 1000 then
@@ -278,18 +270,20 @@ local function main()
       lines[#lines + 1] = { name = it.name, price = it.price, qty = qty }
       total = total + it.price * qty
     end
-    total = math.floor(total * 100 + 0.5) / 100
-    if type(o.total) ~= "number" or math.abs(o.total - total) > 0.001 then
+    total = dev.roundCents(total)
+    -- (o.total == o.total rejects NaN, which passes any comparison test)
+    if type(o.total) ~= "number" or o.total ~= o.total or math.abs(o.total - total) > 0.001 then
       return false, "Prices changed - check your order"
     end
 
     local no = orders.nextNo
     orders.nextNo = no % 999 + 1
     orders.open[#orders.open + 1] = {
-      no = no, terminal = source, time = now, items = lines, total = total, status = "open",
+      no = no, terminal = source, req = o.req, time = now, items = lines, total = total,
+      status = "open",
     }
     saveOrders()
-    lastOrderAt[source], lastReq[source] = now, { req = o.req, no = no }
+    lastOrderAt[source] = now
     chime()
     if ui then ui.status = "New order #" .. no .. " (" .. source .. ")" end
     os.queueEvent("mc_redraw")
@@ -298,7 +292,7 @@ local function main()
 
   -- From a terminal: only what that terminal offers, while it is open
   local function placeOrder(name, d, msg)
-    if d.closed and not (lastReq[name] and lastReq[name].req == msg.req) then
+    if d.closed and not findByReq(name, msg.req) then
       return false, "Ordering is closed"
     end
     local avail = {}
@@ -319,7 +313,8 @@ local function main()
     return addOrder(source, avail, args, nil)
   end
 
-  -- Move an open order to the history as "done" or "cancelled"
+  -- Move an open order to the history as "done" or "cancelled". Today's
+  -- totals count an order on the day it is finished.
   local function finishOrder(no, status)
     for i, o in ipairs(orders.open) do
       if o.no == no then
@@ -330,7 +325,7 @@ local function main()
         if status == "done" then
           rollDay()
           orders.dayCount = orders.dayCount + 1
-          orders.dayRevenue = math.floor((orders.dayRevenue + o.total) * 100 + 0.5) / 100
+          orders.dayRevenue = dev.roundCents(orders.dayRevenue + o.total)
         end
         saveOrders()
         return true
@@ -340,21 +335,12 @@ local function main()
   end
 
   local function openModem()
-    local m = peripheral.find("modem", function(_, p) return p.isWireless() end)
-    modemName = m and peripheral.getName(m) or nil
-    if modemName then rednet.open(modemName) end
+    modemName = dev.openModem()
     return modemName ~= nil
   end
 
-  local function isOnline(name)
-    local t = lastSeen[name]
-    return t ~= nil and os.epoch("utc") - t < ONLINE_SECONDS * 1000
-  end
-
-  local function remoteOnline(name)
-    local t = remoteSeen[name]
-    return t ~= nil and os.epoch("utc") - t < REMOTE_SECONDS * 1000
-  end
+  local function isOnline(name) return dev.seenWithin(lastSeen, name, ONLINE_SECONDS) end
+  local function remoteOnline(name) return dev.seenWithin(remoteSeen, name, REMOTE_SECONDS) end
 
   -- Signed message to a display or pocket
   local function sendSigned(entry, name, dir, msg)
@@ -363,13 +349,27 @@ local function main()
     end
   end
 
-  -- The state also carries the admin password hash (displays use it to
-  -- protect Ctrl+T)
+  -- Displays use the admin password hash to protect Ctrl+T. It is only sent
+  -- when a device reported (in its hello) a different hash than ours, so it
+  -- is not on the air with every update.
+  local devAdmin = {}   -- name -> tag reported by the device (false = none)
+
+  local function forgetDevice(name)
+    lastSeen[name], lastSeq[name], remoteSeen[name], remoteSeq[name] = nil, nil, nil, nil
+    devVer[name], devBad[name], devProgress[name], devAdmin[name] = nil, nil, nil, nil
+    lastOrderAt[name] = nil
+  end
+
   local function pushTo(name)
     local d = db.displays[name]
-    if d then
-      sendSigned(d, name, "c2d", { type = "state", menu = menu.resolve(db, d), admin = db.admin })
+    if not d then return end
+    local msg = { type = "state", menu = menu.resolve(db, d) }
+    local tag = dev.adminTag(sec, db.admin)
+    if devAdmin[name] ~= nil and devAdmin[name] ~= tag then
+      msg.admin = db.admin
+      devAdmin[name] = tag      -- assume it arrives; the next hello tells
     end
+    sendSigned(d, name, "c2d", msg)
   end
 
   local function pushAll()
@@ -441,7 +441,7 @@ local function main()
     if not ok then return false, target end
     save()
     if target == "all" then pushAll() elseif target ~= "none" then pushTo(target) end
-    if action == "forget" then lastSeen[args.name], lastSeq[args.name] = nil, nil end
+    if action == "forget" then forgetDevice(args.name) end
     broadcastSnapshots()
     os.queueEvent("mc_redraw")
     return true
@@ -482,10 +482,12 @@ local function main()
     if d.id ~= id then d.id = id; save() end
     lastSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
+      devAdmin[name] = type(msg.adminTag) == "string" and msg.adminTag or false
       pushTo(name)
       updateHello(d, name, "c2d", d.kind or "display", msg)
     elseif msg.type == "update_get" then
       serveChunk(d, name, "c2d", d.kind or "display", msg)
+      return true, true   -- no redraw for every chunk
     elseif msg.type == "order" and menu.isTerminal(d) then
       local ok, res = placeOrder(name, d, msg)
       sendSigned(d, name, "c2d", {
@@ -511,6 +513,7 @@ local function main()
       updateHello(r, name, "c2p", "pocket", msg)
     elseif msg.type == "update_get" then
       serveChunk(r, name, "c2p", "pocket", msg)
+      return true, true
     elseif msg.type == "action" then
       local ok, err, info = applyAction(msg.action, msg.args, "Register " .. name)
       sendSigned(r, name, "c2p", { type = "result", req = msg.req, ok = ok, err = err, info = info })
@@ -530,23 +533,24 @@ local function main()
           sendHelloRequests()
         else
           os.queueEvent("mc_redraw")
+          -- (only the chime timer can be lost here, which does not matter)
           repeat local ev = os.pullEvent() until ev == "peripheral"
         end
         os.queueEvent("mc_redraw")
       else
         local ev, a, env, proto = os.pullEvent()
         if ev == "rednet_message" and proto == PROTOCOL then
-          local ok = false
+          local ok, quiet = false, false
           if type(env) == "table" and type(env.name) == "string" and type(env.body) == "string" then
             local d, r = db.displays[env.name], db.remotes[env.name]
             if d and d.key then
-              ok = handleDisplay(a, env, d)
+              ok, quiet = handleDisplay(a, env, d)
             elseif r and r.key then
-              ok = handleRemote(a, env, r)
+              ok, quiet = handleRemote(a, env, r)
             end
           end
           if not ok then rejected = rejected + 1 end
-          os.queueEvent("mc_redraw")
+          if not quiet then os.queueEvent("mc_redraw") end
         elseif ev == "timer" and a == chimeTimer then
           chimeTimer = nil
           chimeSecond()
@@ -572,9 +576,6 @@ local function main()
     return db.displays[name] ~= nil
   end
 
-  -- Display or order terminal: fresh key on a floppy, plus its program and
-  -- an installer (mcdisk.lua as the disk's startup.lua), so booting a new
-  -- computer next to the disk sets it up. Returns a status message.
   local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua" }
 
   -- Copy files { {from here, to name on mount}, ... }. Checks that all exist
@@ -596,6 +597,9 @@ local function main()
     end
   end
 
+  -- Display or order terminal: fresh key on a floppy, plus its program and
+  -- an installer (mcdisk.lua as the disk's startup.lua), so booting a new
+  -- computer next to the disk sets it up. Returns a status message.
   local function pairDisplay(name, kind)
     kind = kind or "display"
     if nameTaken(name, "display") then return "A pocket already uses that name" end
@@ -616,6 +620,7 @@ local function main()
     local problem = copyFiles(mount, {
       { PROGRAMS[kind], PROGRAMS[kind] },
       { "mcsecure.lua", "mcsecure.lua" },
+      { "mcdevice.lua", "mcdevice.lua" },
       { "mcupdate.lua", "mcupdate.lua" },
       { "mcboot.lua", "mcboot.lua" },
       { "mcdisk.lua", "startup.lua" },
@@ -634,10 +639,9 @@ local function main()
     local d = existing or menu.newDisplay(db, kind)
     d.key, d.id = key, nil     -- the old key (if any) stops working now
     db.displays[name] = d
-    lastSeq[name], lastSeen[name] = nil, nil
+    forgetDevice(name)
     save()
     broadcastSnapshots()
-    lastReq[name], lastOrderAt[name] = nil, nil
     return "Disk ready: boot '" .. name .. "' next to it (or type disk/startup)"
   end
 
@@ -645,6 +649,7 @@ local function main()
     { "mcpocket.lua", "mcpocket.lua" },
     { "mcmenu.lua", "mcmenu.lua" },
     { "mcsecure.lua", "mcsecure.lua" },
+    { "mcdevice.lua", "mcdevice.lua" },
     { "mcupdate.lua", "mcupdate.lua" },
     { "mcboot.lua", "startup.lua" },
   }
@@ -662,6 +667,7 @@ local function main()
       { "mcdisplay.lua", "mcdisplay.lua" },
       { "mcterminal.lua", "mcterminal.lua" },
       { "mcsecure.lua", "mcsecure.lua" },
+      { "mcdevice.lua", "mcdevice.lua" },
       { "mcupdate.lua", "mcupdate.lua" },
       { "mcboot.lua", "mcboot.lua" },
       { "mcdisk.lua", "startup.lua" },
@@ -721,8 +727,8 @@ local function main()
     f.write(textutils.serialize({ name = name, controllerId = os.getComputerID(), wrapped = wrapped }))
     f.close()
 
-    db.remotes[name] = { key = sec.toHex(key), id = nil }
-    remoteSeq[name], remoteSeen[name] = nil, nil
+    db.remotes[name] = { key = sec.toHex(key) }
+    forgetDevice(name)
     save()
     return "Pocket '" .. name .. "' paired. Take it out and reboot it."
   end
@@ -741,7 +747,9 @@ local function main()
     end,
   }
 
-  local function askNewPassword(title)
+  -- Returns the new password hash, or nil when the prompt timed out (the
+  -- screen locked) and `canCancel` is set. Empty input cancels as well.
+  local function askNewPassword(title, canCancel)
     local note = ""
     while true do
       ui.blankScreen(title, {
@@ -750,7 +758,10 @@ local function main()
         "", note,
       })
       local a = ui.prompt("New password", "", "*")
-      if #a < 6 then
+      if ui.locked or (canCancel and a == "") then
+        if canCancel then return nil end
+        ui.locked = false     -- first start: nothing to protect yet, ask again
+      elseif #a < 6 then
         note = "Too short."
       elseif ui.prompt("Repeat password", "", "*") ~= a then
         note = "The passwords did not match."
@@ -797,7 +808,7 @@ local function main()
           buttons = { { "Revoke", function()
             if ui.confirm("Revoke pocket '" .. name .. "'") then
               db.remotes[name] = nil
-              remoteSeen[name], remoteSeq[name] = nil, nil
+              forgetDevice(name)
               save()
               ui.status = "Revoked: its messages are now rejected"
             end
@@ -829,7 +840,8 @@ local function main()
   -- Update status of every display, terminal and pocket
   local function updateStatus(name, kind)
     local r = release[kind]
-    local online = kind == "pocket" and remoteOnline(name) or (kind ~= "pocket" and isOnline(name))
+    local online
+    if kind == "pocket" then online = remoteOnline(name) else online = isOnline(name) end
     local v, p = devVer[name], devProgress[name]
     if not r then return "release incomplete", colors.red end
     if v == nil then return online and "waiting for hello" or "offline", colors.gray end
@@ -916,7 +928,9 @@ local function main()
             u.status = "Wrong password"
             return
           end
-          setAdmin(askNewPassword("Change admin password"))
+          local admin = askNewPassword("Change admin password", true)
+          if not admin then u.status = "Not changed"; return end
+          setAdmin(admin)
           pushAll()               -- displays get the new hash for Ctrl+T
           u.status = "Password changed"
         end },

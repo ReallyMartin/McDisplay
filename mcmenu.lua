@@ -9,13 +9,13 @@
 --
 -- The UI works on a "store":
 --   store.getDb()          data to show (nil while not loaded yet)
---   store.run(action, a)   -> ok, err   apply an action (locally or remotely)
+--   store.run(action, a)   -> ok, err, info   apply an action (locally or
+--                          remotely; info = order number for placeOrder)
 --   store.isOnline(name)   display seen recently
 --   store.isPaired(name)   display has a key
 --   store.getOrders()      optional: { open, history, dayCount, dayRevenue }
 --                          (order actions placeOrder/finishOrder/clearHistory
---                          go through store.run; placeOrder's third result
---                          is the order number)
+--                          go through store.run)
 
 local M = {}
 
@@ -412,24 +412,38 @@ function M.newUI(store, opts)
     if #stack > 1 then stack[#stack] = nil end
   end
 
+  local function labelWidth() return math.max(8, math.floor(W * 0.6)) end
+
   -- Ask for text on the bottom line. `default` is pre-filled; `mask` hides
-  -- the input (e.g. "*" for passwords).
+  -- the input (e.g. "*" for passwords). An unanswered prompt counts as idle:
+  -- after idleSeconds it gives up, returns `default` (nothing changes) and
+  -- locks the screen. Not while unlocking (ui.locked is set then).
   local function prompt(label, default, mask)
+    default = default or ""
     term.setCursorPos(1, H)
     term.setBackgroundColor(colors.gray)
     term.setTextColor(colors.white)
     term.clearLine()
-    term.write(" " .. fit(label, math.max(8, math.floor(W / 2))) .. ": ")
+    term.write(" " .. fit(label, labelWidth()) .. ": ")
     term.setTextColor(colors.yellow)
     term.setCursorBlink(true)
-    local s = read(mask, nil, nil, default or "")
+    local s
+    if opts.idleSeconds and not ui.locked then
+      parallel.waitForAny(
+        function() s = read(mask, nil, nil, default) end,
+        function() sleep(opts.idleSeconds) end)
+      if s == nil then s, ui.locked = default, true end
+    else
+      s = read(mask, nil, nil, default)
+    end
     term.setCursorBlink(false)
     if opts.sec then opts.sec.addEntropy(os.epoch("utc")) end
     return s
   end
 
+  -- The question is shortened first, so "(y/n)" always shows
   local function confirm(question)
-    return prompt(question .. " (y/n)", ""):lower():sub(1, 1) == "y"
+    return prompt(fit(question, labelWidth() - 6) .. " (y/n)", ""):lower():sub(1, 1) == "y"
   end
 
   -- Number prompt; returns nil (and sets the status) on empty/invalid input
@@ -476,8 +490,7 @@ function M.newUI(store, opts)
     return ok
   end
 
-  ui.fit, ui.pad, ui.prompt, ui.confirm, ui.promptNumber = fit, pad, prompt, confirm, promptNumber
-  ui.busy, ui.blankScreen, ui.act = busy, blankScreen, act
+  ui.prompt, ui.confirm, ui.busy, ui.blankScreen = prompt, confirm, busy, blankScreen
   ui.pushScreen, ui.popScreen = pushScreen, popScreen
 
   -------------------------------------------------------------------------
@@ -610,7 +623,7 @@ function M.newUI(store, opts)
           { "Setup", function() pushScreen(settingsScreen()) end },
         }),
         rows = rows,
-        help = "Click a display or terminal to edit it.",
+        help = "Click one to edit it",
       }
     end }
   end
@@ -631,7 +644,9 @@ function M.newUI(store, opts)
           rows[#rows + 1] = {
             cols = { { t = "[x] " .. s.title, w = 24 }, { t = shown .. "/" .. #s.items .. " items", w = 12 } },
             onClick = function() act("showSection", { name = name, sid = sid, show = false }) end,
-            buttons = {
+            buttons = W < 40 and {
+              { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
+            } or {
               { "\30", function() act("moveDisplaySection", { name = name, sid = sid, delta = -1 }) end },
               { "\31", function() act("moveDisplaySection", { name = name, sid = sid, delta = 1 }) end },
               { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
@@ -863,9 +878,13 @@ function M.newUI(store, opts)
       local rows = {}
       for _, ord in ipairs(o.open) do
         local no = ord.no
+        -- Narrow screens drop the extra columns, so the total moves up front
+        local head = W < 40
+          and ("#" .. no .. " " .. M.money(db, ord.total) .. " " .. tostring(ord.terminal))
+          or ("#" .. no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal))
         rows[#rows + 1] = {
           cols = {
-            { t = "#" .. no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal), w = 26 },
+            { t = head, w = 26 },
             { t = M.money(db, ord.total), w = 10 },
           },
           fg = colors.yellow,
@@ -902,7 +921,7 @@ function M.newUI(store, opts)
           { "History", function() pushScreen(historyScreen()) end },
         },
         rows = rows,
-        help = "Oldest first. New orders appear automatically.",
+        help = "Oldest first, updates live",
       }
     end }
   end
@@ -935,7 +954,7 @@ function M.newUI(store, opts)
           { "< Back", popScreen },
           { "Clear history", function()
             if confirm("Clear the order history") and act("clearHistory", {}) then
-              ui.status = "History cleared (today's totals kept)"
+              ui.status = "History cleared"
             end
           end },
         },
@@ -948,6 +967,9 @@ function M.newUI(store, opts)
   -- The register: take an order by hand from the whole catalog
   newOrderScreen = function()
     local qty, order = {}, {}   -- iid -> qty; iids in the order they were added
+    -- One request id per cart: pressing Place again after a lost reply finds
+    -- the order the controller may already have. Any change starts a new one.
+    local req
     return { build = function(db)
       local avail, rows = {}, {}
       for _, s in ipairs(db.sections) do
@@ -969,18 +991,22 @@ function M.newUI(store, opts)
                 ui.status = "At most 20 of one item"; return
               end
               qty[iid] = q + 1
+              req = nil
             end
             local q = qty[iid] or 0
-            local buttons = { { "+", add } }
-            if q > 0 then
-              buttons[2] = { "-", function()
+            -- Both buttons always, so "+" stays in the same place
+            local buttons = {
+              { "-", function()
+                if q == 0 then return end
                 qty[iid] = q - 1
                 if qty[iid] <= 0 then
                   qty[iid] = nil
                   table.remove(order, indexOf(order, iid))
                 end
-              end }
-            end
+                req = nil
+              end },
+              { "+", add },
+            }
             rows[#rows + 1] = {
               cols = {
                 { t = (q > 0 and (q .. "x ") or "   ") .. it.name, w = 26 },
@@ -998,25 +1024,30 @@ function M.newUI(store, opts)
       -- Drop what is no longer available; total with the controller's rounding
       local items, n, total = {}, 0, 0
       for i = #order, 1, -1 do
-        if not avail[order[i]] then qty[order[i]] = nil; table.remove(order, i) end
+        if not avail[order[i]] then
+          qty[order[i]] = nil
+          table.remove(order, i)
+          req = nil
+        end
       end
       for _, iid in ipairs(order) do
         items[#items + 1] = { id = iid, qty = qty[iid] }
         n = n + qty[iid]
         total = total + avail[iid].price * qty[iid]
       end
-      total = math.floor(total * 100 + 0.5) / 100
+      total = roundPrice(total)
 
       local toolbar = {
         { "< Back", popScreen },
-        { "Clear", function() qty, order = {}, {} end },
+        { "Clear", function() qty, order, req = {}, {}, nil end },
       }
       if n > 0 then
         toolbar[3] = { "Place " .. M.money(db, total), function()
           busy("Placing order...")
-          local ok, err, no = store.run("placeOrder", { items = items, total = total, req = os.epoch("utc") })
+          req = req or os.epoch("utc")
+          local ok, err, no = store.run("placeOrder", { items = items, total = total, req = req })
           if ok then
-            qty, order = {}, {}
+            qty, order, req = {}, {}, nil
             popScreen()
             ui.status = "Order #" .. tostring(no) .. " placed"
           else
@@ -1099,8 +1130,6 @@ function M.newUI(store, opts)
       end
     end
   end
-
-  function ui.redraw() os.queueEvent("mc_redraw") end
 
   return ui
 end
