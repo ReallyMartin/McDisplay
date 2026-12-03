@@ -158,63 +158,101 @@ local function setBoard(b)
 end
 
 ---------------------------------------------------------------------------
--- Drawing
+-- Canvas (same as mcdisplay.lua): a sub-pixel buffer, 2x3 sub-pixels per
+-- character cell drawn with block characters, plus a text layer on top.
+-- The outermost ring of sub-pixels/cells only shows the background.
 ---------------------------------------------------------------------------
-local W, H = 0, 0
+local W, H = 0, 0            -- monitor size in characters
+local PW, PH                 -- in sub-pixels
 local MIN_W, MIN_H = 29, 12
+local pix, overlay
 local fit = dev.fit
 
-local function fill(x, y, w, h, bg)
-  if w <= 0 or h <= 0 then return end
-  mon.setBackgroundColor(bg)
-  local s = string.rep(" ", w)
-  for yy = y, y + h - 1 do
-    mon.setCursorPos(x, yy)
-    mon.write(s)
+local function toBlit(c)
+  if colors.toBlit then return colors.toBlit(c) end
+  local i = math.floor(math.log(c) / math.log(2) + 0.5)
+  return ("0123456789abcdef"):sub(i + 1, i + 1)
+end
+
+local function newCanvas(bg)
+  W, H = mon.getSize()
+  PW, PH = W * 2, H * 3
+  pix, overlay = {}, {}
+  for y = 1, PH do
+    local r = {}
+    for x = 1, PW do r[x] = bg end
+    pix[y] = r
   end
 end
 
-local function text(x, y, s, fg, bg)
-  mon.setCursorPos(x, y)
-  mon.setTextColor(fg)
-  mon.setBackgroundColor(bg)
-  mon.write(s)
+local function setPx(x, y, c)
+  if x < 2 or x > PW - 1 or y < 2 or y > PH - 1 then return end -- edge buffer
+  pix[y][x] = c
 end
 
--- Centered in the columns x .. x+w-1
-local function centerIn(x, w, y, s, fg, bg)
-  s = fit(s, w - 2)
-  text(x + math.floor((w - #s) / 2), y, s, fg, bg)
+local function fillPx(x, y, w, h, c)
+  for yy = y, y + h - 1 do
+    for xx = x, x + w - 1 do setPx(xx, yy, c) end
+  end
 end
 
-local function blitColor(c) return string.format("%x", math.floor(math.log(c) / math.log(2) + 0.5)) end
+local function cellX(col) return col * 2 - 1 end
+local function cellY(row) return row * 3 - 2 end
+
+-- Normal (small) text on top of the canvas
+local function text(col, row, str, fg, bg)
+  if row < 2 or row > H - 1 then return end
+  overlay[row] = overlay[row] or {}
+  for i = 1, #str do
+    local c = col + i - 1
+    if c >= 2 and c <= W - 1 then
+      overlay[row][c] = { str:sub(i, i), fg, bg or pix[cellY(row)][cellX(c)] }
+    end
+  end
+end
+
+local function centerText(row, str, fg, bg)
+  str = fit(str, W - 6)
+  text(math.floor((W - #str) / 2) + 1, row, str, fg, bg)
+end
+
 local BITS = { 1, 2, 4, 8, 16 }
 
--- Draw a grid of sub-pixels (on(px, py), 0-based, 2x3 per character) as
--- block characters, `cells` wide and `rows` tall, top-left at (col, row)
-local function blitPixels(col, row, cells, rows, on, fg, bg)
-  local fgB, bgB = blitColor(fg), blitColor(bg)
-  for r = 0, rows - 1 do
+local function flush()
+  for row = 1, H do
     local chars, fgs, bgs = {}, {}, {}
-    for c = 0, cells - 1 do
-      local p = {}
-      for i = 0, 5 do p[i + 1] = on(c * 2 + i % 2, r * 3 + math.floor(i / 2)) end
-      -- Block characters always draw the bottom-right sub-pixel in the
-      -- background color, so that pixel decides which color is the background
-      local inv, code = p[6], 128
-      for i = 1, 5 do
-        if p[i] ~= inv then code = code + BITS[i] end
+    local ov = overlay[row] or {}
+    for col = 1, W do
+      local o = ov[col]
+      if o then
+        chars[col], fgs[col], bgs[col] = o[1], toBlit(o[2]), toBlit(o[3])
+      else
+        local x0, y0 = cellX(col), cellY(row)
+        local p = {
+          pix[y0][x0],     pix[y0][x0 + 1],
+          pix[y0 + 1][x0], pix[y0 + 1][x0 + 1],
+          pix[y0 + 2][x0], pix[y0 + 2][x0 + 1],
+        }
+        -- Block characters always draw the bottom-right sub-pixel in the
+        -- background color, so that pixel decides the cell background
+        local bg, fg, code = p[6], p[6], 128
+        for i = 1, 5 do
+          if p[i] ~= bg then
+            fg = p[i]
+            code = code + BITS[i]
+          end
+        end
+        chars[col], fgs[col], bgs[col] = string.char(code), toBlit(fg), toBlit(bg)
       end
-      chars[#chars + 1] = string.char(code)
-      fgs[#fgs + 1] = inv and bgB or fgB
-      bgs[#bgs + 1] = inv and fgB or bgB
     end
-    mon.setCursorPos(col, row + r)
+    mon.setCursorPos(1, row)
     mon.blit(table.concat(chars), table.concat(fgs), table.concat(bgs))
   end
 end
 
--- Logo: the same two parabolic arches as on the menu board (mcdisplay.lua)
+---------------------------------------------------------------------------
+-- Logo (golden arches), same shape as on the menu board
+---------------------------------------------------------------------------
 local ARCH_OUTER  = 0.60
 local ARCH_INNER  = 0.34
 local ARCH_HOLE   = 0.72
@@ -229,115 +267,168 @@ local function inArch(x, y, c)
   return dx >= ARCH_INNER * math.sqrt(1 - y / ARCH_HOLE)
 end
 
-local function drawLogo(col, row, rows, fg, bg)
-  local h = rows * 3
+-- Top-left corner at sub-pixel (x, y), h tall; returns the width
+local function drawLogo(x, y, h, c)
   local w = math.floor(h * LOGO_ASPECT + 0.5)
-  blitPixels(col, row, math.ceil(w / 2), rows, function(px, py)
-    if px >= w then return false end
-    local lx = ((px + 0.5) - w / 2) / w * ARCH_SPAN
-    local ly = (h - (py + 0.5)) / h
-    return inArch(lx, ly, -0.5) or inArch(lx, ly, 0.5)
-  end, fg, bg)
-  return math.ceil(w / 2)
+  local cx, bottom = (x - 1) + w / 2, (y - 1) + h
+  for py = y, y + h - 1 do
+    for px = x, x + w - 1 do
+      local lx = ((px - 0.5) - cx) / w * ARCH_SPAN
+      local ly = (bottom - (py - 0.5)) / h
+      if inArch(lx, ly, -0.5) or inArch(lx, ly, 0.5) then setPx(px, py, c) end
+    end
+  end
+  return w
 end
 
--- Big digits: 3x5 font, 2x2 sub-pixels per font pixel, 1 font pixel apart.
--- A number of n digits is 4n-1 characters wide and 4 rows tall.
-local FONT = {
-  ["0"] = { "###", "# #", "# #", "# #", "###" }, ["1"] = { " # ", "## ", " # ", " # ", "###" },
-  ["2"] = { "###", "  #", "###", "#  ", "###" }, ["3"] = { "###", "  #", "###", "  #", "###" },
-  ["4"] = { "# #", "# #", "###", "  #", "  #" }, ["5"] = { "###", "#  ", "###", "  #", "###" },
-  ["6"] = { "###", "#  ", "###", "# #", "###" }, ["7"] = { "###", "  #", "  #", "  #", "  #" },
-  ["8"] = { "###", "# #", "###", "# #", "###" }, ["9"] = { "###", "# #", "###", "  #", "###" },
+---------------------------------------------------------------------------
+-- Pixel font: the menu board's 3x5 item font (only what the board needs)
+---------------------------------------------------------------------------
+local FONT_SRC = { -- rows separated by spaces, "1" = pixel
+  A="010 101 111 101 101", C="011 100 100 100 011", D="110 101 101 101 110",
+  E="111 100 110 100 111", G="011 100 101 101 011", I="111 010 010 010 111",
+  N="1001 1101 1011 1001 1001", P="110 101 110 100 100", R="110 101 110 101 101",
+  V="101 101 101 101 010", Y="101 101 010 010 010",
+  ["0"]="111 101 101 101 111", ["1"]="010 110 010 010 111", ["2"]="110 001 010 100 111",
+  ["3"]="110 001 010 001 110", ["4"]="101 101 111 001 001", ["5"]="111 100 110 001 110",
+  ["6"]="011 100 111 101 111", ["7"]="111 001 010 010 010", ["8"]="111 101 111 101 111",
+  ["9"]="111 101 111 001 110", ["+"]="000 010 111 010 000", ["-"]="000 000 111 000 000",
 }
-local BIG_ROWS = 4
+local FONT = {}
+for ch, src in pairs(FONT_SRC) do
+  local rows = {}
+  for r in src:gmatch("%S+") do rows[#rows + 1] = r end
+  FONT[ch] = { rows = rows, w = #rows[1] }
+end
+local FONT_H, FONT_SPACE = 5, 2
 
-local function bigWidth(no) return 4 * #tostring(no) - 1 end
-
-local function bigNumber(col, row, no, fg, bg)
-  local s = tostring(no)
-  blitPixels(col, row, bigWidth(no), BIG_ROWS, function(px, py)
-    py = py - 1                       -- one sub-pixel of space on top
-    if py < 0 or py >= 10 then return false end
-    local digit = math.floor(px / 8) + 1
-    local fx = math.floor((px % 8) / 2) + 1
-    if fx > 3 or digit > #s then return false end
-    local g = FONT[s:sub(digit, digit)]
-    return g[math.floor(py / 2) + 1]:sub(fx, fx) == "#"
-  end, fg, bg)
+local function textWidth(str, k)
+  local w = 0
+  for i = 1, #str do
+    local g = FONT[str:sub(i, i)]
+    w = w + ((g and g.w or FONT_SPACE) + 1) * k
+  end
+  return math.max(0, w - k)
 end
 
--- One column: a title bar, then the numbers. Big numbers when they all fit,
--- otherwise a grid of normal-size numbers (and "+N" when even that is full).
-local function drawColumn(x, w, top, bottom, title, titleBg, list, fg)
-  fill(x, top, w, 1, titleBg)
-  centerIn(x, w, top, title, C_TEXT, titleBg)
-  local y0 = top + 2
-  local avail = bottom - y0 + 1
-  if avail < 1 then return end
-  if #list == 0 then
-    centerIn(x, w, y0, "-", C_MUTED, C_BOARD)
-    return
+-- Draw at sub-pixel (x, y) with each font pixel k x k sub-pixels
+local function drawText(str, x, y, c, k)
+  local cx = x
+  for i = 1, #str do
+    local g = FONT[str:sub(i, i)]
+    if g then
+      for r = 1, #g.rows do
+        local row = g.rows[r]
+        for j = 1, g.w do
+          if row:sub(j, j) == "1" then fillPx(cx + (j - 1) * k, y + (r - 1) * k, k, k, c) end
+        end
+      end
+      cx = cx + (g.w + 1) * k
+    else
+      cx = cx + (FONT_SPACE + 1) * k
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Board
+---------------------------------------------------------------------------
+-- Header like the menu board's (same height, red band, gold rule), with
+-- only the logo, centered. Returns the first free row below it.
+local function drawHeader()
+  local rows = math.max(6, math.min(12, math.floor(H * 0.18)))
+  local hp = rows * 3
+  fillPx(2, 2, PW - 2, hp, C_BRAND)
+  fillPx(2, hp + 1, PW - 2, 1, C_GOLD)
+  local h = hp - 4
+  local w = math.floor(h * LOGO_ASPECT + 0.5)
+  drawLogo(math.floor((PW - w) / 2) + 1, 4, h, C_GOLD)
+  return rows + 2
+end
+
+-- Footer like the menu board's: red band, gold text centered. Long notes
+-- fall back to shorter ones instead of being cut off.
+local function drawFooter(notes, fg)
+  local row = H - 1
+  fillPx(2, cellY(row) - 2, PW - 2, 7, C_BRAND)
+  local msg = notes[#notes]
+  for _, n in ipairs(notes) do
+    if #n <= W - 6 then msg = n; break end
+  end
+  centerText(row, msg, fg)
+end
+
+-- One column: a title bar, then the order numbers as large as they fit
+-- (pixel font at scale 4 down to 1). When even scale 1 is full, the last
+-- spot shows "+N".
+local function drawColumn(col, w, top, bottom, title, barColor, list, fg)
+  local x, xw = cellX(col), w * 2
+  -- Title bar: 3 rows, title in the pixel font
+  fillPx(x, cellY(top), xw, 9, barColor)
+  local tk = (textWidth(title, 1) <= xw - 4) and 1 or nil
+  if tk then
+    drawText(title, x + math.floor((xw - textWidth(title, 1)) / 2), cellY(top) + 2, C_TEXT, 1)
+  else
+    text(col + math.floor((w - math.min(#title, w)) / 2), top + 1, fit(title, w), C_TEXT, barColor)
   end
 
-  -- Big: slots 11 wide (3 digits) plus a gap, BIG_ROWS + 1 tall
-  local perRow = math.max(1, math.floor((w - 1) / 13))
-  local bigRows = math.floor((avail + 1) / (BIG_ROWS + 1))
-  if w >= 13 and #list <= perRow * bigRows then
-    local slotW = math.floor(w / perRow)
-    for i, o in ipairs(list) do
-      local r, c = math.floor((i - 1) / perRow), (i - 1) % perRow
-      local bw = bigWidth(o.no)
-      bigNumber(x + c * slotW + math.floor((slotW - bw) / 2), y0 + r * (BIG_ROWS + 1), o.no, fg, C_BOARD)
-    end
-    return
-  end
+  local y0 = cellY(top + 4)
+  local ph = cellY(bottom) + 2 - y0 + 1     -- sub-pixels available
+  if #list == 0 then return end
 
-  -- Small: "123" in cells 5 wide, one row apart
-  local cellW = 5
-  perRow = math.max(1, math.floor((w - 1) / cellW))
-  local cap = perRow * avail
-  local x0 = x + math.floor((w - perRow * cellW) / 2) + 1
-  for i, o in ipairs(list) do
-    local r, c = math.floor((i - 1) / perRow), (i - 1) % perRow
-    if i == cap and #list > cap then
-      text(x0 + c * cellW, y0 + r, "+" .. (#list - cap + 1), C_MUTED, C_BOARD)
-      break
+  local widest = 0
+  for _, o in ipairs(list) do widest = math.max(widest, #tostring(o.no)) end
+  for k = 4, 1, -1 do
+    local numW = textWidth(string.rep("0", widest), k)
+    local gapX, gapY = 2 * k + 2, 3 * k
+    local perRow = math.floor((xw + gapX) / (numW + gapX))
+    local nRows = math.floor((ph + gapY) / (FONT_H * k + gapY))
+    local cap = perRow * nRows
+    if perRow >= 1 and nRows >= 1 and (#list <= cap or k == 1) then
+      local slot = math.floor(xw / perRow)
+      for i, o in ipairs(list) do
+        local r, c = math.floor((i - 1) / perRow), (i - 1) % perRow
+        local s, color = tostring(o.no), fg
+        if i == cap and #list > cap then s, color = "+" .. (#list - cap + 1), C_MUTED end
+        drawText(s, x + c * slot + math.floor((slot - textWidth(s, k)) / 2),
+          y0 + r * (FONT_H * k + gapY), color, k)
+        if i == cap then break end
+      end
+      return
     end
-    text(x0 + c * cellW, y0 + r, tostring(o.no), fg, C_BOARD)
   end
 end
 
 local function draw()
   if not mon then return end
-  mon.setBackgroundColor(C_BOARD)
-  mon.clear()
+  newCanvas(C_BOARD)
   if W < MIN_W or H < MIN_H then
-    centerIn(1, W, math.floor(H / 2), "Monitor too small", C_TEXT, C_BOARD)
+    centerText(math.floor(H / 2), "Monitor too small", C_TEXT)
+    flush()
     return
   end
-
-  -- Header: logo + title
-  fill(1, 1, W, 3, C_BRAND)
-  drawLogo(2, 1, 3, C_GOLD, C_BRAND)
-  local title = BOARD and BOARD.title ~= "" and BOARD.title or "Orders"
-  centerIn(8, W - 14, 2, title, C_TEXT, C_BRAND)
+  local top = drawHeader()
 
   if not BOARD then
-    local mid = math.floor((H + 3) / 2)
-    centerIn(1, W, mid - 1, message, C_GOLD, C_BOARD)
-    centerIn(1, W, mid + 1, subMessage, C_MUTED, C_BOARD)
+    local mid = math.floor((top + H - 2) / 2)
+    centerText(mid - 1, message, C_GOLD)
+    centerText(mid + 1, subMessage, C_MUTED)
+    drawFooter({ "" }, C_GOLD)
+    flush()
     return
   end
 
-  -- Bottom line: a hint for customers (or a warning)
-  local bottom = H
   local stale = os.epoch("utc") - lastNews > STALE * 1000
-  if H >= 16 then
-    local note = stale and "No connection to the counter - numbers may be out of date"
-      or BOARD.note or "Your order is ready when your number is shown under READY"
-    centerIn(1, W, H, note, stale and C_BRAND or C_MUTED, C_BOARD)
-    bottom = H - 2
+  if stale then
+    drawFooter({ "No connection to the counter - numbers may be out of date",
+      "No connection to the counter", "Offline" }, C_TEXT)
+  else
+    drawFooter(BOARD.note and { BOARD.note } or {
+      "Your order is ready when your number is shown under READY",
+      "Your order is ready when its number is under READY",
+      "Collect your order when it is READY",
+      "Watch for your number",
+    }, C_GOLD)
   end
 
   local received, preparing, ready = {}, {}, {}
@@ -347,16 +438,19 @@ local function draw()
     else received[#received + 1] = o end
   end
 
-  -- Columns: RECEIVED and PREPARING 30% each, READY the rest, 1-wide dividers
-  local top = 5
-  local w1 = math.floor((W - 2) * 0.3)
-  local w2 = w1
-  local w3 = W - 2 - w1 - w2
-  drawColumn(1, w1, top, bottom, "RECEIVED", C_LINE, received, C_TEXT)
-  fill(w1 + 1, top, 1, bottom - top + 1, C_LINE)
-  drawColumn(w1 + 2, w2, top, bottom, "PREPARING", C_LINE, preparing, C_TEXT)
-  fill(w1 + w2 + 2, top, 1, bottom - top + 1, C_LINE)
-  drawColumn(w1 + w2 + 3, w3, top, bottom, "READY", C_GO, ready, C_GOLD)
+  -- Columns: RECEIVED and PREPARING 30% each, READY the rest
+  local MARGIN, GAP = 2, 2
+  local bottom = H - 4
+  local usable = W - 2 * MARGIN - 2 * GAP
+  local w1 = math.floor(usable * 0.3)
+  local w3 = usable - 2 * w1
+  local c1 = MARGIN + 1
+  local c2 = c1 + w1 + GAP
+  local c3 = c2 + w1 + GAP
+  drawColumn(c1, w1, top, bottom, "RECEIVED", C_LINE, received, C_TEXT)
+  drawColumn(c2, w1, top, bottom, "PREPARING", C_LINE, preparing, C_TEXT)
+  drawColumn(c3, w3, top, bottom, "READY", C_GO, ready, C_GOLD)
+  flush()
 end
 
 -- Text scale: 1 on big monitors, 0.5 otherwise. Changing the scale fires

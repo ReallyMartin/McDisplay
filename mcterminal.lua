@@ -351,7 +351,7 @@ end
 
 -- Red header with the logo; returns the first row below it.
 -- big (welcome screen): large logo with the title underneath.
--- Otherwise a small logo left of the title (a gold "M" on small monitors).
+-- Otherwise (order pages) only the title.
 local function headerBar(title, big)
   if big and H >= 24 then
     fill(1, 1, W, 9, C_BRAND)
@@ -360,16 +360,13 @@ local function headerBar(title, big)
     center(8, title, C_TEXT, C_BRAND)
     return 10
   elseif H >= 20 then
+    -- Order pages: just the title (the logo is only on the welcome screen)
     fill(1, 1, W, 3, C_BRAND)
-    drawLogo(2, 1, 3, C_GOLD, C_BRAND)
-    local s = fit(title, W - 14)
-    text(math.floor((W - #s) / 2) + 1, 2, s, C_TEXT, C_BRAND)
+    center(2, title, C_TEXT, C_BRAND)
     return 4
   end
   fill(1, 1, W, 1, C_BRAND)
-  text(2, 1, "M", C_GOLD, C_BRAND)
-  local s = fit(title, W - 8)
-  text(math.floor((W - #s) / 2) + 1, 1, s, C_TEXT, C_BRAND)
+  center(1, title, C_TEXT, C_BRAND)
   return 2
 end
 
