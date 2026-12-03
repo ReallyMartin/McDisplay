@@ -1465,6 +1465,89 @@ local function main()
     end }
   end
 
+  -------------------------------------------------------------------------
+  -- Update from GitHub (what install.lua does, without the questions):
+  -- the file list comes from the current install.lua, every file is
+  -- downloaded and checked to be valid Lua first, and only then are the
+  -- files replaced (the old ones kept as .bak). Then the controller
+  -- restarts; the devices update themselves over the air after that.
+  -------------------------------------------------------------------------
+  local UPDATE_BASE = "https://raw.githubusercontent.com/ReallyMartin/McDisplay/main/"
+
+  local function fetch(name)
+    local res, err = http.get(UPDATE_BASE .. name .. "?t=" .. os.epoch("utc"))  -- no stale cache
+    if not res then return nil, tostring(err) end
+    local code = res.getResponseCode()
+    local body = res.readAll()
+    res.close()
+    if code ~= 200 then return nil, "HTTP " .. code end
+    if not body or #body == 0 then return nil, "empty file" end
+    return body
+  end
+
+  local function updateFromGitHub()
+    if not http then return "The http API is disabled on this server" end
+    ui.busy("Getting the file list...")
+    local installer, err = fetch("install.lua")
+    if not installer then return "Download failed: install.lua (" .. err .. ")" end
+    -- Only plain program names from the FILES list are taken
+    local block = installer:match("local FILES = (%b{})")
+    local names = {}
+    for name in (block or ""):gmatch('"(mc%w+%.lua)"') do names[#names + 1] = name end
+    if #names < 5 then return "Could not read the file list in install.lua" end
+    names[#names + 1] = "install.lua"
+
+    local got = {}
+    for i, name in ipairs(names) do
+      ui.busy("Downloading " .. name .. " (" .. i .. "/" .. #names .. ")...")
+      local body = name == "install.lua" and installer or nil
+      if not body then
+        body, err = fetch(name)
+        if not body then return "Download failed: " .. name .. " (" .. err .. ") - nothing changed" end
+      end
+      -- A file that is not valid Lua would break the controller: stop here
+      local fn, perr = load(body, "=" .. name, "t", {})
+      if not fn then return name .. " is broken (" .. tostring(perr) .. ") - nothing changed" end
+      got[name] = body
+    end
+
+    -- Nothing changed yet; now write .new files, then swap them in
+    ui.busy("Installing...")
+    local changed = 0
+    for _, name in ipairs(names) do
+      local path = programFile(name)
+      local cur = fs.exists(path) and fs.open(path, "rb")
+      local old = cur and cur.readAll()
+      if cur then cur.close() end
+      if old ~= got[name] then
+        local f = fs.open(path .. ".new", "wb")
+        if not f then return "Could not write " .. name .. " (disk full?)" end
+        f.write(got[name])
+        f.close()
+        changed = changed + 1
+      else
+        got[name] = nil
+      end
+    end
+    if changed == 0 then return "Already up to date" end
+    for _, name in ipairs(names) do
+      if got[name] then
+        local path = programFile(name)
+        if fs.exists(path .. ".bak") then fs.delete(path .. ".bak") end
+        if fs.exists(path) then fs.move(path, path .. ".bak") end
+        fs.move(path .. ".new", path)
+      end
+    end
+    secEvent("warn", "Controller updated from GitHub (" .. changed .. " file(s)) - restarting")
+    flushSecLog(true)
+    ui.blankScreen("McDisplay Control - Updated", {
+      changed .. " file(s) updated. Restarting...",
+      "Devices update themselves over the air afterwards.",
+    })
+    sleep(2)
+    os.reboot()
+  end
+
   ui = menu.newUI(store, {
     title = "McDisplay Control",
     sec = sec,
@@ -1510,6 +1593,12 @@ local function main()
           setAdmin(admin)
           secEvent("warn", "Admin password changed")
           u.status = "Password changed"
+        end },
+        { text = "Update from GitHub", fg = colors.yellow, onClick = function()
+          if u.confirm("Download the latest version and restart") then
+            local ok, res = pcall(updateFromGitHub)
+            u.status = ok and res or ("Update failed: " .. tostring(res))
+          end
         end },
         { text = "Quit to shell", fg = colors.orange, onClick = function()
           if u.confirm("Stop and open the shell") then

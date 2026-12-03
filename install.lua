@@ -7,7 +7,7 @@
 -- controller and copied onto pairing disks / pockets from there), writes
 -- startup.lua and starts the controller. Existing data (mccontrol.db) and
 -- the password (mccontrol.auth) are never touched, so running it again
--- updates the programs. To update: Setup -> Quit to shell, then run it again.
+-- updates the programs. To update later: Setup -> Update from GitHub.
 
 local BASE = "https://raw.githubusercontent.com/ReallyMartin/McDisplay/main/"
 
