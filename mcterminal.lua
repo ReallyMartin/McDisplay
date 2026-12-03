@@ -296,16 +296,57 @@ local function bigNumber(n, y)
   end
 end
 
--- Golden arches logo in block pixels
-local LOGO_BIG   = { " ### ### ", "#   #   #", "#   #   #", "#   #   #", "#   #   #" }
-local LOGO_SMALL = { " # # ", "# # #", "# # #" }
+-- Logo: the same two parabolic arches as on the menu board (mcdisplay.lua),
+-- drawn with 2x3 sub-pixel block characters
+local ARCH_OUTER  = 0.60  -- outer half-width of one arch at the baseline
+local ARCH_INNER  = 0.34  -- inner half-width at the baseline (stroke width)
+local ARCH_HOLE   = 0.72  -- height of the inner opening
+local ARCH_SPAN   = 2 * (0.5 + ARCH_OUTER)
+local LOGO_ASPECT = 1.15  -- width : height
+local BITS = { 1, 2, 4, 8, 16 }
 
-local function drawLogo(art, x, y, px)
-  for r, line in ipairs(art) do
-    for c = 1, #line do
-      if line:sub(c, c) == "#" then fill(x + (c - 1) * px, y + r - 1, px, 1, C_GOLD) end
-    end
+local function inArch(x, y, c)
+  if y < 0 or y > 1 then return false end
+  local dx = math.abs(x - c)
+  if dx > ARCH_OUTER * math.sqrt(1 - y) then return false end
+  if y >= ARCH_HOLE then return true end
+  return dx >= ARCH_INNER * math.sqrt(1 - y / ARCH_HOLE)
+end
+
+local function blitColor(c) return string.format("%x", math.floor(math.log(c) / math.log(2) + 0.5)) end
+
+-- Draws the logo `rows` character rows tall, top-left cell at (col, row);
+-- returns its width in characters
+local function drawLogo(col, row, rows, fg, bg)
+  local h = rows * 3
+  local w = math.floor(h * LOGO_ASPECT + 0.5)
+  local cells = math.ceil(w / 2)
+  local function on(px, py)   -- sub-pixel, 0-based
+    if px >= w then return false end
+    local lx = ((px + 0.5) - w / 2) / w * ARCH_SPAN
+    local ly = (h - (py + 0.5)) / h
+    return inArch(lx, ly, -0.5) or inArch(lx, ly, 0.5)
   end
+  local fgB, bgB = blitColor(fg), blitColor(bg)
+  for r = 0, rows - 1 do
+    local chars, fgs, bgs = {}, {}, {}
+    for c = 0, cells - 1 do
+      local p = {}
+      for i = 0, 5 do p[i + 1] = on(c * 2 + i % 2, r * 3 + math.floor(i / 2)) end
+      -- Block characters always draw the bottom-right sub-pixel in the
+      -- background color, so that pixel decides which color is the background
+      local inv, code = p[6], 128
+      for i = 1, 5 do
+        if p[i] ~= inv then code = code + BITS[i] end
+      end
+      chars[#chars + 1] = string.char(code)
+      fgs[#fgs + 1] = inv and bgB or fgB
+      bgs[#bgs + 1] = inv and fgB or bgB
+    end
+    mon.setCursorPos(col, row + r)
+    mon.blit(table.concat(chars), table.concat(fgs), table.concat(bgs))
+  end
+  return cells
 end
 
 -- Red header with the logo; returns the first row below it.
@@ -314,13 +355,13 @@ end
 local function headerBar(title, big)
   if big and H >= 24 then
     fill(1, 1, W, 9, C_BRAND)
-    local px = W >= 24 and 2 or 1
-    drawLogo(LOGO_BIG, math.floor((W - #LOGO_BIG[1] * px) / 2) + 1, 2, px)
+    local lw = math.ceil(math.floor(15 * LOGO_ASPECT + 0.5) / 2)   -- 5 rows tall
+    drawLogo(math.floor((W - lw) / 2) + 1, 2, 5, C_GOLD, C_BRAND)
     center(8, title, C_TEXT, C_BRAND)
     return 10
   elseif H >= 20 then
     fill(1, 1, W, 3, C_BRAND)
-    drawLogo(LOGO_SMALL, 2, 1, 1)
+    drawLogo(2, 1, 3, C_GOLD, C_BRAND)
     local s = fit(title, W - 14)
     text(math.floor((W - #s) / 2) + 1, 2, s, C_TEXT, C_BRAND)
     return 4
