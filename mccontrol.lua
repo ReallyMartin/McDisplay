@@ -162,7 +162,8 @@ local function main()
   -- Older databases kept the password only inside the db
   if db.admin and not fs.exists(AUTH_FILE) then writeTable(AUTH_FILE, db.admin) end
 
-  local function save() writeTable(DB_FILE, db) end
+  local snapCache = { text = nil, at = 0 }   -- pocket snapshot (snapshotText)
+  local function save() snapCache.text = nil; writeTable(DB_FILE, db) end
   local function setAdmin(admin)
     db.admin = admin
     writeTable(AUTH_FILE, admin)
@@ -277,7 +278,7 @@ local function main()
   end
 
   local orders = loadOrders()
-  local function saveOrders() writeTable(ORDERS_FILE, orders) end
+  local function saveOrders() snapCache.text = nil; writeTable(ORDERS_FILE, orders) end
 
   -- Today's totals start again when the date changes
   local function rollDay()
@@ -520,40 +521,55 @@ local function main()
   end
 
   -- What pockets see: everything except keys and the password hash
-  local function snapshot()
-    local copy = textutils.unserialize(textutils.serialize(db))
+  -- The snapshot travels as one compact, already serialized string: built
+  -- once, reused for every pocket and every hello until something changes
+  -- (save/saveOrders clear it) or it is a few seconds old (online states).
+  -- Serializing the whole menu in Lua is the slow part of a pocket connecting.
+  local function snapshotText()
+    local now = os.epoch("utc")
+    if snapCache.text and now - snapCache.at < 3000 then return snapCache.text end
+    -- Shallow copies: only what pockets may see (no keys, no password hash)
+    local copy = {}
+    for k, v in pairs(db) do copy[k] = v end
     copy.admin, copy.remotes = nil, nil
-    local online = {}
-    for name, d in pairs(copy.displays) do
-      d.paired = d.key ~= nil
-      d.key, d.id, d.rekey = nil, nil, nil
+    local displays, online = {}, {}
+    for name, d in pairs(db.displays) do
+      local c = {}
+      for k, v in pairs(d) do c[k] = v end
+      c.paired = d.key ~= nil
+      c.key, c.id, c.rekey, c.copiedBy = nil, nil, nil, nil
+      displays[name] = c
       online[name] = isOnline(name)
     end
+    copy.displays = displays
     local history = {}
     for i = 1, math.min(20, #orders.history) do history[i] = orders.history[i] end
     rollDay()
-    return {
-      type = "snapshot", db = copy, online = online,
+    local snap = {
+      db = copy, online = online,
       orders = {
         open = orders.open, history = history, day = orders.day,
         dayCount = orders.dayCount, dayRevenue = orders.dayRevenue,
       },
     }
+    local ok, text = pcall(textutils.serialize, snap, { compact = true })
+    if not ok then text = textutils.serialize(snap) end
+    snapCache.text, snapCache.at = text, now
+    return text
   end
 
   -- Each pocket gets its own permissions with the snapshot (nil = everything)
-  local function sendSnapshot(name, snap)
+  local function sendSnapshot(name, text)
     local r = db.remotes[name]
     if not r then return end
-    snap = snap or snapshot()
-    snap.perms = r.perms
-    sendSigned(r, name, "c2p", snap)
+    sendSigned(r, name, "c2p", { type = "snapshot", data = text or snapshotText(), perms = r.perms })
   end
 
   local function broadcastSnapshots()
-    local snap = snapshot()   -- built once, perms set per pocket
+    snapCache.text = nil       -- called after a change: build it fresh
+    local text = snapshotText()
     for name in pairs(db.remotes) do
-      if remoteOnline(name) then sendSnapshot(name, snap) end
+      if remoteOnline(name) then sendSnapshot(name, text) end
     end
   end
 

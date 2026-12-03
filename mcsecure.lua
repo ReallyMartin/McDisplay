@@ -301,7 +301,10 @@ local MAX_AGE = 60000
 function M.seal(key, name, dir, msg)
   lastSent = math.max(lastSent + 1, os.epoch("utc"))
   msg.dir, msg.seq = dir, lastSent
-  local body = textutils.serialize(msg)
+  -- Compact (no indentation): less to sign and to send. Older CC versions
+  -- without the option get the normal form.
+  local ok, body = pcall(textutils.serialize, msg, { compact = true })
+  if not ok then body = textutils.serialize(msg) end
   return { v = 1, name = name, body = body, mac = M.toHex(M.hmac(key, name .. "|" .. body)) }
 end
 

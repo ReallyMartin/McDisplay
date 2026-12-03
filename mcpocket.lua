@@ -221,6 +221,14 @@ local function netLoop()
       local ev, a, env, proto = os.pullEvent()
       if ev == "rednet_message" then
         local msg = link.receive(a, env, proto)
+        -- New controllers send the snapshot as one serialized string (faster)
+        if msg and msg.type == "snapshot" and type(msg.data) == "string" then
+          local s = textutils.unserialize(msg.data)
+          if type(s) == "table" and type(s.db) == "table" then
+            msg = { type = "snapshot", db = s.db, online = type(s.online) == "table" and s.online or {},
+              orders = s.orders, perms = msg.perms }
+          end
+        end
         if not msg then
           -- not for us, locked, or not signed by the controller: ignored
         elseif updater and updater.handle(msg) then
@@ -301,8 +309,10 @@ local function unlock()
   end
   -- Reaching the lock screen means this version works (see mcboot.lua)
   if updater then updater.confirm() end
-  -- Forget everything while locked
-  link.key, snap, seenOrders, unlockedPw = nil, nil, nil, nil
+  -- Forget the key and password while locked. The last snapshot (menu and
+  -- orders, nothing secret) stays, so unlocking shows it at once; a fresh
+  -- one follows right after the hello.
+  link.key, unlockedPw = nil, nil
   local note = ""
   while true do
     ui.blankScreen("Pocket - Locked", {
