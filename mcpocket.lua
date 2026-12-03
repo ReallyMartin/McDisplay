@@ -174,7 +174,12 @@ local function netLoop()
         if not msg then
           -- not for us, locked, or not signed by the controller: ignored
         elseif updater and updater.handle(msg) then
-          if updater.state == "ready" then os.queueEvent("mc_redraw") end
+          if updater.state == "ready" and ui then
+            -- Install right away: locking runs unlock(), which applies it and
+            -- restarts (an open prompt finishes first)
+            ui.locked = true
+            os.queueEvent("mc_redraw")
+          end
         elseif msg.type == "snapshot" and type(msg.db) == "table" then
           snap, lastSnap = msg, os.epoch("utc")
           noteNewOrders(msg.orders)
@@ -204,10 +209,14 @@ end
 local failDelay = 2
 
 local function unlock()
-  -- A downloaded update is installed when the pocket locks
+  -- A downloaded update is installed as soon as it is complete
   if updater and updater.state == "ready" then
-    ui.blankScreen("Pocket - Updating", { "Installing an update from the controller..." })
+    ui.blankScreen("Pocket - Updating", {
+      "Installing an update from the controller.",
+      "The pocket restarts; then enter the password again.",
+    })
     link.key = nil
+    sleep(2)
     updater.apply()
   end
   -- Reaching the lock screen means this version works (see mcboot.lua)
@@ -246,7 +255,7 @@ ui = menu.newUI(store, {
   statusBar = function()
     if not modemName then return "No ender modem" end
     if not connected() then return "No connection" end
-    if updater and updater.state == "ready" then return "Update: installs on [Lock]" end
+    if updater and updater.state == "downloading" then return "Downloading update..." end
     if snap.rejected and snap.rejected > 0 then return snap.rejected .. " rejected msgs" end
   end,
   settingsRows = function(u)
