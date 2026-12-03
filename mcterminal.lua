@@ -1,0 +1,780 @@
+-- mcterminal.lua
+-- Self-order terminal (kiosk) for an advanced computer with an ADVANCED
+-- (touch) monitor attached on any side. Recommended monitor: 3 wide x 2 high
+-- or bigger (minimum 2 x 2).
+--
+-- Customers tap products on the monitor, review their order and place it.
+-- The order goes to the control computer (`mccontrol.lua`), which checks and
+-- prices it and answers with an order number that is shown big on screen.
+--
+-- What this terminal offers (sections, hidden items, open/closed) is set on
+-- the controller like for a menu board: a terminal is a "display" of kind
+-- "terminal" there. Sold-out items can't be ordered.
+--
+-- Security (needs `mcsecure.lua` next to this file): paired with the
+-- controller by a floppy disk ("+ Terminal" on the controller). Every message
+-- is signed with this terminal's own key and replay-protected; the controller
+-- never trusts names or prices from the terminal. Ctrl+T asks for the admin
+-- password, and booting from a disk is disabled.
+--
+-- Closed: when the controller says closed, or while a redstone signal is
+-- present on `closedSide`, ordering is not available.
+
+---------------------------------------------------------------------------
+-- CONFIG
+---------------------------------------------------------------------------
+local PROTOCOL      = "mcdisplay"
+local CACHE_FILE    = "mcterminal_state.dat"
+local HEARTBEAT     = 30     -- seconds between "hello" messages
+local IDLE_RESET    = 60     -- seconds without a touch before the order is dropped
+local DONE_SECONDS  = 15     -- how long the order number stays on screen
+local REPLY_SECONDS = 5      -- wait for the controller (one resend, then give up)
+local MAX_LINES     = 20     -- different products per order (controller limit)
+local MAX_QTY       = 20     -- of one product (controller limit)
+
+local CONFIG = {
+  side       = nil,          -- monitor side; nil = first advanced monitor found
+  closedSide = "front",      -- redstone input that switches to closed mode
+
+  palette = {
+    [colors.red]       = 0xDA291C, -- brand red (header, remove buttons)
+    [colors.yellow]    = 0xFFC72C, -- golden yellow (prices, highlights)
+    [colors.black]     = 0x1C1C1C, -- background
+    [colors.gray]      = 0x4A4A4A, -- bars, inactive buttons
+    [colors.lightGray] = 0xA8A8A8, -- muted text
+    [colors.white]     = 0xF7F7F7, -- text
+    [colors.green]     = 0x2E9E44, -- add / place order buttons
+  },
+}
+
+local C_BRAND = colors.red
+local C_GOLD  = colors.yellow
+local C_BOARD = colors.black
+local C_LINE  = colors.gray
+local C_MUTED = colors.lightGray
+local C_TEXT  = colors.white
+local C_GO    = colors.green
+
+---------------------------------------------------------------------------
+-- Protection first (same as mcdisplay.lua)
+---------------------------------------------------------------------------
+local oldPullEvent = os.pullEvent
+os.pullEvent = os.pullEventRaw
+if settings.get("shell.allow_disk_startup") ~= false then
+  settings.set("shell.allow_disk_startup", false)
+  settings.save()
+end
+
+local KEY_FILE = "mcdisplay.key"
+
+local function restartAfter(msg)
+  term.setBackgroundColor(colors.black)
+  term.setTextColor(colors.white)
+  term.clear()
+  term.setCursorPos(1, 1)
+  printError(msg)
+  print("Restarting in 15 seconds...")
+  sleep(15)
+  os.reboot()
+end
+
+-- Unpaired terminals hold no secrets and may stop with an error
+local function fail(msg)
+  if fs.exists(KEY_FILE) then restartAfter(msg) end
+  os.pullEvent = oldPullEvent
+  error(msg, 0)
+end
+
+local okSec, sec = pcall(dofile, fs.combine(fs.getDir(shell.getRunningProgram()), "mcsecure.lua"))
+if not okSec then fail("Security module missing or broken: " .. tostring(sec)) end
+
+---------------------------------------------------------------------------
+-- Monitor and modem
+---------------------------------------------------------------------------
+local SIDE          -- monitor side, set by findMonitor()
+local mon
+local modemName
+
+local function findMonitor()
+  local m
+  if CONFIG.side then
+    if peripheral.getType(CONFIG.side) == "monitor" then m = peripheral.wrap(CONFIG.side) end
+    if not m then return "No monitor on side '" .. CONFIG.side .. "'" end
+  else
+    m = peripheral.find("monitor", function(_, p) return p.isColor() end)
+    if not m then return "No advanced (color) monitor attached" end
+  end
+  if not m.isColor() then return "The monitor is not an advanced (color) monitor" end
+  mon, SIDE = m, peripheral.getName(m)
+end
+
+local function openModem()
+  local m = peripheral.find("modem", function(_, p) return p.isWireless() end)
+  modemName = m and peripheral.getName(m) or nil
+  if modemName then rednet.open(modemName) end
+  return modemName ~= nil
+end
+
+local function readTable(path)
+  if not fs.exists(path) then return nil end
+  local f = fs.open(path, "r")
+  if not f then return nil end
+  local data = textutils.unserialize(f.readAll())
+  f.close()
+  return type(data) == "table" and data or nil
+end
+
+local function writeTable(path, data)
+  local f = fs.open(path, "w")
+  f.write(textutils.serialize(data))
+  f.close()
+end
+
+---------------------------------------------------------------------------
+-- Pairing (same key file format as mcdisplay.lua)
+---------------------------------------------------------------------------
+local PAIR
+local NAME, KEY, CONTROLLER
+
+local function validPairing(d)
+  return type(d) == "table" and type(d.name) == "string" and d.name ~= ""
+    and type(d.key) == "string" and #d.key == 64 and sec.fromHex(d.key) ~= nil
+    and type(d.controllerId) == "number"
+end
+
+local function applyPairing(d)
+  PAIR = d
+  NAME, KEY, CONTROLLER = d.name, sec.fromHex(d.key), d.controllerId
+end
+
+local function loadPairing()
+  local d = readTable(KEY_FILE)
+  if validPairing(d) then applyPairing(d); return true end
+  return false
+end
+
+-- Only used while unpaired
+local function importPairingDisk()
+  for _, drv in ipairs({ peripheral.find("drive") }) do
+    local mount = drv.isDiskPresent() and drv.getMountPath()
+    if mount then
+      local path = fs.combine(mount, KEY_FILE)
+      local d = readTable(path)
+      if validPairing(d) then
+        writeTable(KEY_FILE, d)
+        fs.delete(path)
+        applyPairing(d)
+        return true
+      end
+    end
+  end
+  return false
+end
+
+---------------------------------------------------------------------------
+-- Menu (what this terminal offers) and the customer's order
+---------------------------------------------------------------------------
+local MENU   -- from the controller or the cache; nil until the first one
+
+local function infoMenu(text, sub)
+  return { title = "Order here", closed = true, currency = "$", subtitle = {},
+           sections = {}, closedText = text, closedSubtext = sub }
+end
+
+local M = infoMenu("Not paired", "Insert a pairing disk from the controller")
+
+local cart = {}      -- { {id, name, price, qty}, ... } in the order added
+local notice         -- short message on the summary bar (until the next touch)
+
+-- Keep only items with what an order needs
+local function setMenu(menu)
+  if type(menu) ~= "table" then return false end
+  local sections = {}
+  for _, s in ipairs(type(menu.sections) == "table" and menu.sections or {}) do
+    local items = {}
+    for _, it in ipairs(type(s.items) == "table" and s.items or {}) do
+      if type(it.id) == "string" and type(it.price) == "number" then
+        items[#items + 1] = { id = it.id, name = tostring(it.name or "?"), price = it.price }
+      end
+    end
+    if #items > 0 then
+      sections[#sections + 1] = { title = tostring(s.title or ""), items = items }
+    end
+  end
+  menu.sections = sections
+  menu.title    = tostring(menu.title or "")
+  menu.currency = menu.currency or "$"
+  menu.subtitle = type(menu.subtitle) == "table" and menu.subtitle or {}
+  MENU, M = menu, menu
+  return true
+end
+
+local function loadCache()
+  local data = readTable(CACHE_FILE)
+  if data then setMenu(data) end
+end
+
+local function saveCache() writeTable(CACHE_FILE, MENU) end
+
+local function closedNow()
+  return MENU == nil or M.closed == true or redstone.getInput(CONFIG.closedSide)
+end
+
+local function money(v)
+  return (M.currency or "$") .. string.format("%.2f", v or 0)
+end
+
+-- Same rounding as the controller
+local function cartTotals()
+  local n, t = 0, 0
+  for _, l in ipairs(cart) do
+    n = n + l.qty
+    t = t + l.price * l.qty
+  end
+  return n, math.floor(t * 100 + 0.5) / 100
+end
+
+-- After a new menu: drop what is no longer offered, take the new prices
+local function reconcileCart()
+  local avail = {}
+  for _, s in ipairs(M.sections) do
+    for _, it in ipairs(s.items) do avail[it.id] = it end
+  end
+  local kept, changed = {}, false
+  for _, l in ipairs(cart) do
+    local it = avail[l.id]
+    if it then
+      if it.price ~= l.price or it.name ~= l.name then changed = true end
+      l.price, l.name = it.price, it.name
+      kept[#kept + 1] = l
+    else
+      changed = true
+    end
+  end
+  cart = kept
+  if changed then notice = "Your order was updated (menu changed)" end
+end
+
+---------------------------------------------------------------------------
+-- Drawing
+---------------------------------------------------------------------------
+local W, H = 0, 0
+local MIN_W, MIN_H = 26, 14
+local hits = {}
+
+local screen = "welcome"  -- welcome, menu, review, sending, done, message
+local tab, scroll = 1, 0
+local doneNo
+local msgText, msgBack
+
+local function fit(s, w)
+  s = tostring(s)
+  if w <= 0 then return "" end
+  if #s <= w then return s end
+  if w <= 2 then return s:sub(1, w) end
+  return s:sub(1, w - 2) .. ".."
+end
+
+local function fill(x, y, w, h, bg)
+  if w <= 0 or h <= 0 then return end
+  mon.setBackgroundColor(bg)
+  local s = string.rep(" ", w)
+  for yy = y, y + h - 1 do
+    mon.setCursorPos(x, yy)
+    mon.write(s)
+  end
+end
+
+local function text(x, y, s, fg, bg)
+  mon.setCursorPos(x, y)
+  mon.setTextColor(fg)
+  mon.setBackgroundColor(bg)
+  mon.write(s)
+end
+
+local function center(y, s, fg, bg)
+  s = fit(s, W - 2)
+  text(math.floor((W - #s) / 2) + 1, y, s, fg, bg)
+end
+
+local function onTouch(x1, y1, x2, y2, fn) hits[#hits + 1] = { x1, y1, x2, y2, fn } end
+
+-- A filled button with a centered label; fn = nil draws it disabled
+local function button(x, y, w, h, label, bg, fg, fn)
+  fill(x, y, w, h, bg)
+  label = fit(label, w - 2)
+  text(x + math.floor((w - #label) / 2), y + math.floor((h - 1) / 2), label, fg, bg)
+  if fn then onTouch(x, y, x + w - 1, y + h - 1, fn) end
+end
+
+-- Big digits for the order number (each pixel is 2 characters wide)
+local FONT = {
+  ["0"] = { "###", "# #", "# #", "# #", "###" }, ["1"] = { " # ", "## ", " # ", " # ", "###" },
+  ["2"] = { "###", "  #", "###", "#  ", "###" }, ["3"] = { "###", "  #", "###", "  #", "###" },
+  ["4"] = { "# #", "# #", "###", "  #", "  #" }, ["5"] = { "###", "#  ", "###", "  #", "###" },
+  ["6"] = { "###", "#  ", "###", "# #", "###" }, ["7"] = { "###", "  #", "  #", "  #", "  #" },
+  ["8"] = { "###", "# #", "###", "# #", "###" }, ["9"] = { "###", "# #", "###", "  #", "###" },
+}
+
+local function bigNumber(n, y)
+  local s = tostring(n)
+  local total = #s * 8 - 2
+  if total > W - 2 then
+    center(y + 2, "#" .. s, C_GOLD, C_BOARD)
+    return
+  end
+  local x0 = math.floor((W - total) / 2) + 1
+  for i = 1, #s do
+    local g = FONT[s:sub(i, i)]
+    for r = 1, 5 do
+      for c = 1, 3 do
+        if g[r]:sub(c, c) == "#" then fill(x0 + (i - 1) * 8 + (c - 1) * 2, y + r - 1, 2, 1, C_GOLD) end
+      end
+    end
+  end
+end
+
+local function headerBar(title, rows)
+  fill(1, 1, W, rows, C_BRAND)
+  center(math.floor((rows + 1) / 2), title, C_TEXT, C_BRAND)
+end
+
+-- Scrolling list between rows top..bottom; rowFn(index, y) draws one entry
+local function list(n, top, bottom, rowFn)
+  local per = H >= 20 and 2 or 1
+  local cap = math.floor((bottom - top + 1) / per)
+  local needScroll = n > cap
+  if needScroll then cap = math.max(1, math.floor((bottom - top) / per)) end
+  scroll = math.max(0, math.min(scroll, math.max(0, n - cap)))
+  for i = 1, cap do
+    local idx = i + scroll
+    if idx > n then break end
+    rowFn(idx, top + (i - 1) * per)
+  end
+  if needScroll then
+    local half = math.floor((W - 2) / 2)
+    local canUp, canDown = scroll > 0, scroll + cap < n
+    button(2, bottom, half - 1, 1, "\30 Back", canUp and C_LINE or C_BOARD, canUp and C_TEXT or C_LINE,
+      canUp and function() scroll = math.max(0, scroll - cap) end or nil)
+    button(2 + half, bottom, W - 2 - half, 1, "More \31", canDown and C_LINE or C_BOARD,
+      canDown and C_TEXT or C_LINE, canDown and function() scroll = scroll + cap end or nil)
+  end
+end
+
+-- Summary line plus a row of buttons ({label, bg, fn, weight}) at the bottom
+local function bottomBar(summary, summaryFg, buttons)
+  fill(1, H - 3, W, 1, C_LINE)
+  text(2, H - 3, fit(summary, W - 2), summaryFg, C_LINE)
+  local weights = 0
+  for _, b in ipairs(buttons) do weights = weights + b[4] end
+  local x, free = 1, W - (#buttons - 1)
+  for i, b in ipairs(buttons) do
+    local w = i == #buttons and (W - x + 1) or math.floor(free * b[4] / weights)
+    button(x, H - 2, w, 3, b[1], b[3] and b[2] or C_LINE, b[3] and C_TEXT or C_MUTED, b[3])
+    x = x + w + 1
+  end
+end
+
+local function resetOrder()
+  cart, notice, tab, scroll = {}, nil, 1, 0
+  screen = "welcome"
+end
+
+local function addToCart(it)
+  for _, l in ipairs(cart) do
+    if l.id == it.id then
+      if l.qty >= MAX_QTY then notice = "At most " .. MAX_QTY .. " of one item"; return end
+      l.qty = l.qty + 1
+      return
+    end
+  end
+  if #cart >= MAX_LINES then notice = "At most " .. MAX_LINES .. " different items"; return end
+  cart[#cart + 1] = { id = it.id, name = it.name, price = it.price, qty = 1 }
+end
+
+local function changeQty(line, delta)
+  if delta > 0 and line.qty >= MAX_QTY then notice = "At most " .. MAX_QTY .. " of one item"; return end
+  line.qty = line.qty + delta
+  if line.qty <= 0 then
+    for i, l in ipairs(cart) do
+      if l == line then table.remove(cart, i); break end
+    end
+    if #cart == 0 then screen, scroll = "menu", 0 end
+  end
+end
+
+local placeOrder   -- defined with the network code
+
+local function drawWelcome()
+  local mid = math.floor(H / 2)
+  headerBar(M.title, 3)
+  if closedNow() then
+    center(mid - 1, M.closedText or "Closed", C_GOLD, C_BOARD)
+    center(mid + 1, M.closedSubtext or "", C_TEXT, C_BOARD)
+    center(mid + 3, "Ordering is not available", C_MUTED, C_BOARD)
+  else
+    local start = function() screen, tab, scroll = "menu", 1, 0 end
+    onTouch(1, 1, W, H, start)    -- anywhere
+    local y = 5
+    for _, s in ipairs(M.subtitle) do
+      if y < mid - 2 then center(y, s, C_MUTED, C_BOARD); y = y + 1 end
+    end
+    local bw = math.min(W - 4, 30)
+    button(math.floor((W - bw) / 2) + 1, mid - 1, bw, 3, "Touch to order", C_GOLD, C_BOARD, start)
+  end
+  if M.footer then center(H, M.footer, C_MUTED, C_BOARD) end
+end
+
+local function drawMenu()
+  headerBar(M.title, 1)
+  local sections = M.sections
+  tab = math.max(1, math.min(tab, #sections))
+
+  -- Section tabs, wrapping onto more rows
+  local x, y = 2, 3
+  for i, s in ipairs(sections) do
+    local label = fit(" " .. s.title .. " ", W - 2)
+    if x > 2 and x + #label - 1 > W - 1 then x, y = 2, y + 1 end
+    local active = i == tab
+    button(x, y, #label, 1, label, active and C_GOLD or C_LINE, active and C_BOARD or C_TEXT,
+      function() tab, scroll = i, 0 end)
+    x = x + #label + 1
+  end
+
+  local items = sections[tab] and sections[tab].items or {}
+  if #sections == 0 then center(y + 3, "Nothing to order right now", C_MUTED, C_BOARD) end
+  local qtyOf = {}
+  for _, l in ipairs(cart) do qtyOf[l.id] = l.qty end
+
+  list(#items, y + 2, H - 5, function(idx, ry)
+    local it = items[idx]
+    local add = function() addToCart(it) end
+    local priceS = money(it.price)
+    local q = qtyOf[it.id]
+    local prefix = q and (q .. "x ") or ""
+    local nameW = W - 2 - 5 - 1 - #priceS - 1
+    text(2, ry, prefix, C_GOLD, C_BOARD)
+    text(2 + #prefix, ry, fit(it.name, nameW - #prefix), C_TEXT, C_BOARD)
+    text(W - 6 - #priceS, ry, priceS, C_GOLD, C_BOARD)
+    onTouch(1, ry, W - 6, ry, add)
+    button(W - 4, ry, 4, 1, "+", C_GO, C_TEXT, add)
+  end)
+
+  local n, total = cartTotals()
+  bottomBar(notice or (n == 0 and "Tap + to add items" or (n .. " item(s)   " .. money(total))),
+    notice and C_GOLD or C_TEXT, {
+      { "Cancel", C_BRAND, resetOrder, 1 },
+      { "Review order", C_GO, n > 0 and function() screen, scroll = "review", 0 end or nil, 2 },
+    })
+end
+
+local function drawReview()
+  headerBar("Your order", 1)
+  list(#cart, 3, H - 5, function(idx, ry)
+    local l = cart[idx]
+    local lineS = money(l.price * l.qty)
+    local plusX = W - #lineS - 5
+    button(2, ry, 3, 1, "-", C_BRAND, C_TEXT, function() changeQty(l, -1) end)
+    text(6, ry, fit(l.qty .. "x " .. l.name, plusX - 7), C_TEXT, C_BOARD)
+    button(plusX, ry, 3, 1, "+", C_GO, C_TEXT, function() changeQty(l, 1) end)
+    text(W - #lineS, ry, lineS, C_GOLD, C_BOARD)
+  end)
+  local _, total = cartTotals()
+  bottomBar(notice or ("Total: " .. money(total)), C_GOLD, {
+    { "< More", C_LINE, function() screen, scroll = "menu", 0 end, 1 },
+    { "Clear", C_BRAND, function() cart, screen, scroll = {}, "menu", 0 end, 1 },
+    { "Place order", C_GO, #cart > 0 and function() placeOrder() end or nil, 2 },
+  })
+end
+
+local function drawDone()
+  local mid = math.floor(H / 2)
+  headerBar("Thank you!", 1)
+  center(mid - 5, "Your order number", C_TEXT, C_BOARD)
+  bigNumber(doneNo, mid - 3)
+  center(mid + 3, "Please wait at the counter", C_TEXT, C_BOARD)
+  center(H, "Touch to continue", C_MUTED, C_BOARD)
+  onTouch(1, 1, W, H, resetOrder)
+end
+
+local function drawMessage()
+  local mid = math.floor(H / 2)
+  headerBar(M.title, 1)
+  center(mid - 1, msgText or "", C_GOLD, C_BOARD)
+  center(mid + 1, "Touch to go back", C_MUTED, C_BOARD)
+  onTouch(1, 1, W, H, function() screen, scroll = msgBack or "welcome", 0 end)
+end
+
+local function draw()
+  if not mon then return end
+  hits = {}
+  mon.setBackgroundColor(C_BOARD)
+  mon.clear()
+  if W < MIN_W or H < MIN_H then
+    center(math.floor(H / 2), "Monitor too small", C_TEXT, C_BOARD)
+    return
+  end
+  -- Closing (controller or redstone) ends an order in progress
+  if (screen == "menu" or screen == "review") and closedNow() then resetOrder() end
+  if screen == "welcome" then drawWelcome()
+  elseif screen == "menu" then drawMenu()
+  elseif screen == "review" then drawReview()
+  elseif screen == "sending" then
+    headerBar(M.title, 1)
+    center(math.floor(H / 2), "Sending your order...", C_TEXT, C_BOARD)
+  elseif screen == "done" then drawDone()
+  else drawMessage() end
+end
+
+local function setup()
+  mon.setTextScale(1)
+  W, H = mon.getSize()
+  if W < 36 or H < 16 then
+    mon.setTextScale(0.5)
+    W, H = mon.getSize()
+  end
+  for slot, rgb in pairs(CONFIG.palette) do mon.setPaletteColor(slot, rgb) end
+end
+
+---------------------------------------------------------------------------
+-- Controller connection
+---------------------------------------------------------------------------
+local lastSeq = 0
+local pending           -- { req, msg, tries } while an order is on its way
+local replyTimer, doneTimer
+
+local function sendSigned(msg)
+  if KEY and modemName then
+    rednet.send(CONTROLLER, sec.seal(KEY, NAME, "d2c", msg), PROTOCOL)
+    return true
+  end
+  return false
+end
+
+local function sendHello() sendSigned({ type = "hello" }) end
+
+local function showMessage(textLine, back)
+  msgText, msgBack, screen = textLine, back, "message"
+end
+
+placeOrder = function()
+  if closedNow() or #cart == 0 then return end
+  local items = {}
+  for _, l in ipairs(cart) do items[#items + 1] = { id = l.id, qty = l.qty } end
+  local _, total = cartTotals()
+  local msg = { type = "order", req = os.epoch("utc"), items = items, total = total }
+  pending = { req = msg.req, msg = msg, tries = 1 }
+  screen = "sending"
+  if not sendSigned(msg) then
+    pending = nil
+    showMessage("Ordering is offline - please order at the counter", "review")
+    return
+  end
+  replyTimer = os.startTimer(REPLY_SECONDS)
+end
+
+local function onReplyTimeout()
+  if not pending then return end
+  if pending.tries < 2 then
+    -- Same request id: the controller returns the same number if it already
+    -- got the first one
+    pending.tries = pending.tries + 1
+    sendSigned(pending.msg)
+    replyTimer = os.startTimer(REPLY_SECONDS)
+  else
+    pending = nil
+    showMessage("Could not reach the counter - please try again", "review")
+  end
+end
+
+local function onOrderResult(msg)
+  if not pending or msg.req ~= pending.req then return end
+  pending, replyTimer = nil, nil
+  if msg.ok and type(msg.no) == "number" then
+    doneNo = msg.no
+    cart, notice, screen = {}, nil, "done"
+    doneTimer = os.startTimer(DONE_SECONDS)
+  else
+    showMessage(tostring(msg.err or "The order was not accepted"), "review")
+  end
+end
+
+---------------------------------------------------------------------------
+-- Status on the computer itself, Ctrl+T
+---------------------------------------------------------------------------
+local function printStatus()
+  term.setBackgroundColor(colors.black)
+  term.setTextColor(colors.white)
+  term.clear()
+  term.setCursorPos(1, 1)
+  if PAIR then
+    print("Order terminal '" .. NAME .. "' on monitor (" .. tostring(SIDE) .. ").")
+    print("Paired with controller #" .. CONTROLLER .. ".")
+  else
+    print("Not paired. On the controller choose '+ Terminal',")
+    print("then put the pairing disk into a disk drive")
+    print("attached to this computer.")
+  end
+  if not modemName then printError("No ender modem attached - can't send orders.") end
+  print("Redstone on '" .. CONFIG.closedSide .. "' stops ordering.")
+  print("Ctrl+T asks for the admin password to stop.")
+end
+
+local failDelay = 2
+local function allowStop()
+  if not (PAIR and PAIR.admin) then return true end
+  print()
+  write("Admin password: ")
+  local pw = read("*")
+  print("Checking...")
+  if sec.checkPassword(PAIR.admin, pw) then return true end
+  print("Wrong password. Wait " .. failDelay .. " s.")
+  sleep(failDelay)
+  failDelay = math.min(60, failDelay * 2)
+  return false
+end
+
+local function waitForMonitor()
+  while true do
+    local problem = findMonitor()
+    if not problem then return true end
+    if not PAIR then fail(problem) end
+    printStatus()
+    printError(problem)
+    print("Waiting for it to be attached...")
+    local ev = os.pullEventRaw()
+    if ev == "terminate" and allowStop() then return false end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Main loop
+---------------------------------------------------------------------------
+local function run()
+  if not loadPairing() then importPairingDisk() end
+  openModem()
+  if PAIR then
+    loadCache()
+    if not MENU then M = infoMenu("Starting...", "Waiting for the controller") end
+  end
+  if not waitForMonitor() then return "stopped" end
+  setup()
+  draw()
+  printStatus()
+  sendHello()
+
+  local lastTouch = os.epoch("utc")
+  local heartbeat = os.startTimer(HEARTBEAT)
+  local tick = os.startTimer(5)
+  while true do
+    local ev, a, b, c = os.pullEventRaw()
+    local redraw = false
+    if ev == "terminate" then
+      if allowStop() then return "stopped" end
+      printStatus()
+      -- The password prompt swallowed our timers: start them again
+      heartbeat, tick = os.startTimer(HEARTBEAT), os.startTimer(5)
+      if pending then replyTimer = os.startTimer(REPLY_SECONDS) end
+      if screen == "done" then doneTimer = os.startTimer(1) end
+      redraw = true
+    elseif ev == "monitor_touch" and a == SIDE then
+      if screen ~= "sending" then
+        lastTouch = os.epoch("utc")
+        notice = nil
+        for i = #hits, 1, -1 do
+          local h = hits[i]
+          if b >= h[1] and b <= h[3] and c >= h[2] and c <= h[4] then
+            h[5]()
+            break
+          end
+        end
+        redraw = true
+      end
+    elseif ev == "timer" then
+      if a == heartbeat then
+        sendHello()
+        heartbeat = os.startTimer(HEARTBEAT)
+      elseif a == replyTimer then
+        replyTimer = nil
+        onReplyTimeout()
+        redraw = true
+      elseif a == doneTimer then
+        doneTimer = nil
+        if screen == "done" then resetOrder(); redraw = true end
+      elseif a == tick then
+        tick = os.startTimer(5)
+        -- An abandoned order is dropped after a while
+        if (screen == "menu" or screen == "review" or screen == "message")
+            and os.epoch("utc") - lastTouch > IDLE_RESET * 1000 then
+          resetOrder()
+          redraw = true
+        end
+      end
+    elseif ev == "rednet_message" and c == PROTOCOL and KEY and a == CONTROLLER
+        and type(b) == "table" and b.name == NAME then
+      local msg = sec.open(KEY, b, "c2d", lastSeq)
+      if msg then
+        lastSeq = msg.seq
+        if msg.type == "state" then
+          local admin = msg.admin
+          if type(admin) == "table" and (not PAIR.admin or PAIR.admin.hash ~= admin.hash) then
+            PAIR.admin = admin
+            writeTable(KEY_FILE, PAIR)
+          end
+          if setMenu(msg.menu) then
+            saveCache()
+            reconcileCart()
+            if #cart == 0 and screen == "review" then screen = "menu" end
+            redraw = true
+          end
+        elseif msg.type == "order_result" then
+          onOrderResult(msg)
+          redraw = true
+        elseif msg.type == "hello_request" then
+          sendHello()
+        end
+      end
+    elseif ev == "disk" and not PAIR then
+      if importPairingDisk() then
+        M = infoMenu("Starting...", "Waiting for the controller")
+        printStatus()
+        print("Paired. The key was removed from the disk; take it out.")
+        sendHello()
+        redraw = true
+      end
+    elseif ev == "redstone" then
+      redraw = true
+    elseif ev == "peripheral" then
+      if not modemName and openModem() then
+        printStatus()
+        sendHello()
+      end
+      if not mon or a == SIDE then
+        if not findMonitor() then setup(); redraw = true end
+      end
+    elseif ev == "peripheral_detach" then
+      if a == modemName then
+        modemName = nil
+        printStatus()
+      end
+      if a == SIDE then
+        mon = nil
+        if not waitForMonitor() then return "stopped" end
+        setup()
+        printStatus()
+        heartbeat, tick = os.startTimer(HEARTBEAT), os.startTimer(5)
+        redraw = true
+      end
+    elseif ev == "monitor_resize" and a == SIDE then
+      setup()
+      redraw = true
+    end
+    if redraw then draw() end
+  end
+end
+
+local ok, err = pcall(run)
+if not ok then fail("mcterminal crashed: " .. tostring(err)) end
+os.pullEvent = oldPullEvent
+printStatus()
+print("Terminal stopped.")

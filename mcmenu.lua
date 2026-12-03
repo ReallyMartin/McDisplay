@@ -48,11 +48,14 @@ function M.newId(db, prefix)
   return prefix .. db.nextId
 end
 
-function M.newDisplay(db)
+-- kind: "display" (menu board, the default) or "terminal" (order kiosk)
+function M.newDisplay(db, kind)
   local secs = {}
   for _, s in ipairs(db.sections) do secs[#secs + 1] = s.id end
-  return { closed = false, sections = secs, hidden = {} }
+  return { closed = false, sections = secs, hidden = {}, kind = kind or "display" }
 end
+
+function M.isTerminal(d) return d ~= nil and d.kind == "terminal" end
 
 function M.money(db, v)
   return db.global.currency .. string.format("%.2f", v or 0)
@@ -106,7 +109,7 @@ function M.resolve(db, d)
       local items = {}
       for _, it in ipairs(s.items) do
         if not it.soldOut and not d.hidden[it.id] then
-          items[#items + 1] = { name = it.name, price = it.price, tag = it.tag }
+          items[#items + 1] = { id = it.id, name = it.name, price = it.price, tag = it.tag }
         end
       end
       -- A section whose items are all sold out/hidden is left out
@@ -571,7 +574,7 @@ function M.newUI(store, opts)
             { t = name, w = 18 },
             { t = not paired and "NOT PAIRED" or (on and "online" or "offline"), w = 11 },
             { t = d.closed and "CLOSED" or "OPEN", w = 7 },
-            { t = #d.sections .. " sect.", w = 8 },
+            { t = M.isTerminal(d) and "terminal" or (#d.sections .. " sect."), w = 8 },
           },
           fg = not paired and colors.red or not on and colors.gray
             or (d.closed and colors.orange or colors.white),
@@ -593,7 +596,7 @@ function M.newUI(store, opts)
           { "Setup", function() pushScreen(settingsScreen()) end },
         }),
         rows = rows,
-        help = "Click a display to edit it.",
+        help = "Click a display or terminal to edit it.",
       }
     end }
   end

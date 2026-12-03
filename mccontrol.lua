@@ -6,6 +6,11 @@
 -- whether the display is closed. Displays and pocket remotes talk to it over
 -- rednet (ender or wireless modem).
 --
+-- Order terminals (mcterminal.lua) are displays of kind "terminal": they get
+-- their menu the same way and send signed orders back. Orders are checked
+-- against what that terminal offers, priced here, numbered, kept in
+-- `mccontrol.orders` and listed under "Orders" (optional speaker chime).
+--
 -- Needs an advanced computer, an ender/wireless modem, a disk drive (for
 -- pairing) and `mcsecure.lua`, `mcmenu.lua` (and `mcpocket.lua` to install on
 -- pockets) next to this file. Data: `mccontrol.db`, password: `mccontrol.auth`.
@@ -38,6 +43,10 @@ local POCKET_KEY     = "mcpocket.key"     -- key file name on pockets
 local ONLINE_SECONDS = 70      -- displays say hello every 30 s
 local REMOTE_SECONDS = 60      -- pockets say hello every 20 s
 local IDLE_LOCK      = 300     -- lock after this many seconds without input
+local ORDERS_FILE    = "mccontrol.orders" -- open orders, history, today's totals
+local MAX_OPEN       = 50      -- refuse new orders above this many open ones
+local ORDER_GAP      = 5       -- seconds between two orders from one terminal
+local HISTORY_SIZE   = 50      -- finished orders kept
 
 local PROGRAM_DIR = fs.getDir(shell.getRunningProgram())
 local function programFile(name) return fs.combine(PROGRAM_DIR, name) end
@@ -170,9 +179,128 @@ local function main()
   -- Network state
   -------------------------------------------------------------------------
   local modemName = nil
-  local lastSeen, lastSeq = {}, {}     -- displays
+  local lastSeen, lastSeq = {}, {}     -- displays and terminals
   local remoteSeen, remoteSeq = {}, {} -- pockets
   local rejected = 0
+  local ui                             -- set further down
+
+  -------------------------------------------------------------------------
+  -- Orders (kept apart from the db, so pockets never receive them)
+  -------------------------------------------------------------------------
+  local function today() return os.date("%Y-%m-%d") end
+
+  local function loadOrders()
+    if not fs.exists(ORDERS_FILE) and fs.exists(ORDERS_FILE .. ".tmp") then
+      fs.move(ORDERS_FILE .. ".tmp", ORDERS_FILE)
+    end
+    local o = readTable(ORDERS_FILE) or {}
+    o.nextNo     = tonumber(o.nextNo) or 1
+    o.open       = type(o.open) == "table" and o.open or {}
+    o.history    = type(o.history) == "table" and o.history or {}
+    o.day        = o.day or today()
+    o.dayCount   = tonumber(o.dayCount) or 0
+    o.dayRevenue = tonumber(o.dayRevenue) or 0
+    return o
+  end
+
+  local orders = loadOrders()
+  local function saveOrders() writeTable(ORDERS_FILE, orders) end
+
+  -- Today's totals start again when the date changes
+  local function rollDay()
+    if orders.day ~= today() then
+      orders.day, orders.dayCount, orders.dayRevenue = today(), 0, 0
+      saveOrders()
+    end
+  end
+
+  -- Speaker chime for new orders: the second note comes from a timer (the
+  -- network loop must never sleep, or it would miss messages)
+  local chimeTimer
+  local function chime()
+    local sp = peripheral.find("speaker")
+    if sp then
+      pcall(sp.playNote, "bell", 3, 16)
+      chimeTimer = os.startTimer(0.25)
+    end
+  end
+  local function chimeSecond()
+    local sp = peripheral.find("speaker")
+    if sp then pcall(sp.playNote, "bell", 3, 20) end
+  end
+
+  local lastOrderAt, lastReq = {}, {}  -- per terminal
+
+  -- Check an order from terminal `name` against what that terminal offers.
+  -- Names and prices come from the catalog, never from the message.
+  -- Returns true, number | false, reason
+  local function placeOrder(name, d, msg)
+    local prev = lastReq[name]
+    if prev and prev.req == msg.req then return true, prev.no end  -- resent: same order
+    if type(msg.req) ~= "number" or type(msg.items) ~= "table" then return false, "Bad order" end
+
+    local offered = menu.resolve(db, d)
+    if d.closed then return false, "Ordering is closed" end
+    if #orders.open >= MAX_OPEN then return false, "Too many open orders - please wait" end
+    local now = os.epoch("utc")
+    if lastOrderAt[name] and now - lastOrderAt[name] < ORDER_GAP * 1000 then
+      return false, "Please wait a moment"
+    end
+    if #msg.items < 1 or #msg.items > 20 then return false, "Bad order" end
+
+    local avail = {}
+    for _, s in ipairs(offered.sections) do
+      for _, it in ipairs(s.items) do avail[it.id] = it end
+    end
+    local lines, total, seen = {}, 0, {}
+    for _, l in ipairs(msg.items) do
+      if type(l) ~= "table" or type(l.id) ~= "string" or seen[l.id] then return false, "Bad order" end
+      local qty = l.qty
+      if type(qty) ~= "number" or qty ~= math.floor(qty) or qty < 1 or qty > 20 then
+        return false, "Bad order"
+      end
+      local it = avail[l.id]
+      if not it then return false, "An item is no longer available" end
+      seen[l.id] = true
+      lines[#lines + 1] = { name = it.name, price = it.price, qty = qty }
+      total = total + it.price * qty
+    end
+    total = math.floor(total * 100 + 0.5) / 100
+    if type(msg.total) ~= "number" or math.abs(msg.total - total) > 0.001 then
+      return false, "Prices changed - check your order"
+    end
+
+    local no = orders.nextNo
+    orders.nextNo = no % 999 + 1
+    orders.open[#orders.open + 1] = {
+      no = no, terminal = name, time = now, items = lines, total = total, status = "open",
+    }
+    saveOrders()
+    lastOrderAt[name], lastReq[name] = now, { req = msg.req, no = no }
+    chime()
+    if ui then ui.status = "New order #" .. no .. " (" .. name .. ")" end
+    return true, no
+  end
+
+  -- Move an open order to the history as "done" or "cancelled"
+  local function finishOrder(no, status)
+    for i, o in ipairs(orders.open) do
+      if o.no == no then
+        table.remove(orders.open, i)
+        o.status, o.finished = status, os.epoch("utc")
+        table.insert(orders.history, 1, o)
+        while #orders.history > HISTORY_SIZE do table.remove(orders.history) end
+        if status == "done" then
+          rollDay()
+          orders.dayCount = orders.dayCount + 1
+          orders.dayRevenue = math.floor((orders.dayRevenue + o.total) * 100 + 0.5) / 100
+        end
+        saveOrders()
+        return true
+      end
+    end
+    return false
+  end
 
   local function openModem()
     local m = peripheral.find("modem", function(_, p) return p.isWireless() end)
@@ -254,18 +382,25 @@ local function main()
   -- Network loop: only signed messages from paired displays/pockets count
   -------------------------------------------------------------------------
   local function handleDisplay(id, env, d)
-    if #env.body > 1024 then return false end   -- display messages are tiny
+    -- display messages are tiny; terminal orders are bigger
+    if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false end
     local msg = sec.open(sec.fromHex(d.key), env, "d2c", lastSeq[env.name])
     if not msg then return false end
     local name = env.name
     lastSeq[name] = msg.seq
+    local wasOnline = isOnline(name)
+    if d.id ~= id then d.id = id; save() end
+    lastSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
-      local wasOnline = isOnline(name)
-      if d.id ~= id then d.id = id; save() end
-      lastSeen[name] = os.epoch("utc")
       pushTo(name)
-      if not wasOnline then broadcastSnapshots() end
+    elseif msg.type == "order" and menu.isTerminal(d) then
+      local ok, res = placeOrder(name, d, msg)
+      sendSigned(d, name, "c2d", {
+        type = "order_result", req = msg.req, ok = ok,
+        no = ok and res or nil, err = (not ok) and res or nil,
+      })
     end
+    if not wasOnline then broadcastSnapshots() end
     return true
   end
 
@@ -315,6 +450,9 @@ local function main()
           end
           if not ok then rejected = rejected + 1 end
           os.queueEvent("mc_redraw")
+        elseif ev == "timer" and a == chimeTimer then
+          chimeTimer = nil
+          chimeSecond()
         elseif ev == "peripheral_detach" and a == modemName then
           modemName = nil
           os.queueEvent("mc_redraw")
@@ -337,20 +475,27 @@ local function main()
     return db.displays[name] ~= nil
   end
 
-  -- Display: fresh key on a floppy, plus the display program and an
-  -- installer (mcdisk.lua as the disk's startup.lua), so booting a new
+  -- Display or order terminal: fresh key on a floppy, plus its program and
+  -- an installer (mcdisk.lua as the disk's startup.lua), so booting a new
   -- computer next to the disk sets it up. Returns a status message.
-  local DISK_FILES = { -- file on the controller -> name on the disk
-    { "mcdisplay.lua", "mcdisplay.lua" },
-    { "mcsecure.lua", "mcsecure.lua" },
-    { "mcdisk.lua", "startup.lua" },
-  }
+  local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua" }
 
-  local function pairDisplay(name)
+  local function pairDisplay(name, kind)
+    kind = kind or "display"
     if nameTaken(name, "display") then return "A pocket already uses that name" end
+    local existing = db.displays[name]
+    if existing and (existing.kind or "display") ~= kind then
+      return "'" .. name .. "' is a " .. (existing.kind or "display") .. " - pick another name"
+    end
     local drv = findDisk()
     if not drv then return "Put a floppy into a disk drive attached here" end
     local mount = drv.getMountPath()
+
+    local DISK_FILES = { -- file on the controller -> name on the disk
+      { PROGRAMS[kind], PROGRAMS[kind] },
+      { "mcsecure.lua", "mcsecure.lua" },
+      { "mcdisk.lua", "startup.lua" },
+    }
 
     -- Check everything before writing anything, so a failure keeps the old key
     local needed = 1024   -- key file
@@ -363,6 +508,11 @@ local function main()
     end
     if fs.getFreeSpace(mount) < needed then return "Disk too full - use an empty floppy" end
 
+    -- The disk installer picks the program it finds: remove the other one
+    for k, prog in pairs(PROGRAMS) do
+      local stale = fs.combine(mount, prog)
+      if k ~= kind and fs.exists(stale) then fs.delete(stale) end
+    end
     for _, f in ipairs(DISK_FILES) do
       local dest = fs.combine(mount, f[2])
       if fs.exists(dest) then fs.delete(dest) end
@@ -378,13 +528,14 @@ local function main()
     f.close()
     pcall(drv.setDiskLabel, "Pairing: " .. name)
 
-    local d = db.displays[name] or menu.newDisplay(db)
+    local d = existing or menu.newDisplay(db, kind)
     d.key, d.id = key, nil     -- the old key (if any) stops working now
     db.displays[name] = d
     lastSeq[name], lastSeen[name] = nil, nil
     save()
     broadcastSnapshots()
-    return "Disk ready: put it in a drive next to '" .. name .. "' and turn it on"
+    lastReq[name], lastOrderAt[name] = nil, nil
+    return "Disk ready: boot '" .. name .. "' next to it (or type disk/startup)"
   end
 
   -- Pocket: key wrapped with the pocket password, plus the programs.
@@ -450,8 +601,6 @@ local function main()
     end,
   }
 
-  local ui
-
   local function askNewPassword(title)
     local note = ""
     while true do
@@ -481,6 +630,7 @@ local function main()
         "Displays and pockets keep working while locked.",
         "",
         not modemName and "WARNING: no ender modem attached." or "",
+        #orders.open > 0 and (#orders.open .. " open order(s) waiting.") or "",
         rejected > 0 and (rejected .. " rejected network messages since start.") or "",
         note,
       })
@@ -535,6 +685,101 @@ local function main()
     end }
   end
 
+  local function money(v) return menu.money(db, v) end
+  local function clock(t) return os.date("%H:%M", math.floor((t or 0) / 1000)) end
+
+  local historyScreen = function()
+    return { build = function()
+      rollDay()
+      local rows = {
+        { text = "Today: " .. orders.dayCount .. " orders, " .. money(orders.dayRevenue),
+          fg = colors.yellow },
+      }
+      for _, o in ipairs(orders.history) do
+        local done = o.status == "done"
+        rows[#rows + 1] = {
+          cols = {
+            { t = "#" .. o.no .. " " .. clock(o.time) .. " " .. o.terminal, w = 26 },
+            { t = money(o.total), w = 10 },
+            { t = done and "done" or "CANCELLED", w = 9 },
+          },
+          fg = done and colors.white or colors.gray,
+        }
+      end
+      if #orders.history == 0 then
+        rows[#rows + 1] = { text = "No finished orders yet.", fg = colors.lightGray }
+      end
+      return {
+        title = "Order history",
+        toolbar = {
+          { "< Back", ui.popScreen },
+          { "Clear history", function()
+            if ui.confirm("Clear the order history") then
+              orders.history = {}
+              saveOrders()
+              ui.status = "History cleared (today's totals kept)"
+            end
+          end },
+        },
+        rows = rows,
+        help = "Last " .. HISTORY_SIZE .. " finished orders, newest first",
+      }
+    end }
+  end
+
+  local ordersScreen = function()
+    return { build = function()
+      local rows = {}
+      for _, o in ipairs(orders.open) do
+        local no = o.no
+        rows[#rows + 1] = {
+          cols = {
+            { t = "#" .. no .. " " .. clock(o.time) .. " " .. o.terminal, w = 26 },
+            { t = money(o.total), w = 10 },
+          },
+          fg = colors.yellow,
+          buttons = {
+            { "Done", function()
+              if finishOrder(no, "done") then ui.status = "Order #" .. no .. " done" end
+            end },
+            { "Cancel", function()
+              if ui.confirm("Cancel order #" .. no) and finishOrder(no, "cancelled") then
+                ui.status = "Order #" .. no .. " cancelled"
+              end
+            end },
+          },
+        }
+        for _, l in ipairs(o.items) do
+          rows[#rows + 1] = {
+            cols = { { t = "   " .. l.qty .. "x " .. l.name, w = 30 }, { t = money(l.price * l.qty), w = 10 } },
+            fg = colors.lightGray,
+          }
+        end
+      end
+      if #rows == 0 then
+        rows[1] = { text = "No open orders.", fg = colors.lightGray }
+      end
+      return {
+        title = "Open orders (" .. #orders.open .. ")",
+        toolbar = {
+          { "< Back", ui.popScreen },
+          { "History", function() ui.pushScreen(historyScreen()) end },
+        },
+        rows = rows,
+        help = "Oldest first. New orders appear automatically.",
+      }
+    end }
+  end
+
+  -- Ask for a name and pair a display or terminal on the floppy
+  local function pairNew(u, kind)
+    local name = u.prompt(kind == "terminal" and "Terminal name" or "Display name", "")
+    if name == "" then return end
+    if #name > 32 then u.status = "Name too long (max 32)"; return end
+    if db.displays[name] and not u.confirm("'" .. name .. "' exists. New key") then return end
+    u.status = pairDisplay(name, kind)
+  end
+
   ui = menu.newUI(store, {
     title = "McDisplay Control",
     sec = sec,
@@ -545,18 +790,19 @@ local function main()
       if rejected > 0 then return rejected .. " rejected (forged/replayed) messages" end
     end,
     homeToolbar = function(u)
-      return { { "+ Pair", function()
-        local name = u.prompt("Display name", "")
-        if name == "" then return end
-        if #name > 32 then u.status = "Name too long (max 32)"; return end
-        if db.displays[name] and not u.confirm("'" .. name .. "' exists. New key") then return end
-        u.status = pairDisplay(name)
-      end } }
+      local n = #orders.open
+      return {
+        { "Orders (" .. n .. ")", function() u.pushScreen(ordersScreen()) end,
+          n > 0 and colors.orange or nil },
+        { "+ Pair", function() pairNew(u, "display") end },
+        { "+ Terminal", function() pairNew(u, "terminal") end },
+      }
     end,
     displayToolbar = function(u, name)
       return { { "Pair", function()
-        if u.confirm("New key for '" .. name .. "' on the disk") then
-          u.status = pairDisplay(name)
+        local d = db.displays[name]
+        if d and u.confirm("New key for '" .. name .. "' on the disk") then
+          u.status = pairDisplay(name, d.kind or "display")
         end
       end } }
     end,

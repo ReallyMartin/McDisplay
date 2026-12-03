@@ -16,7 +16,8 @@ local FILES = {
   "mcmenu.lua",      -- menu editor + data actions (controller and pocket)
   "mcsecure.lua",    -- signatures, passwords (everyone)
   "mcdisplay.lua",   -- display program (copied onto pairing disks)
-  "mcdisk.lua",      -- display installer (startup.lua on pairing disks)
+  "mcterminal.lua",  -- order terminal program (copied onto pairing disks)
+  "mcdisk.lua",      -- display/terminal installer (startup.lua on pairing disks)
   "mcpocket.lua",    -- pocket remote (copied onto pockets)
 }
 
@@ -129,8 +130,9 @@ if fs.exists("mccontrol.db") then
 else
   print("First start: you will choose the admin password.")
 end
-print("Pair displays with '+ Pair' and a floppy disk:")
-print("the disk installs the display program itself.")
+print("Pair displays with '+ Pair' and order terminals")
+print("with '+ Terminal', using a floppy disk: the disk")
+print("installs the program on the new computer itself.")
 print()
 if ask("Start the controller now?") then
   shell.run("mccontrol")
