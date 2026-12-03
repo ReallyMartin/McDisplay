@@ -20,7 +20,7 @@
 -- keeps working while the controller is offline.
 --
 -- Security (needs `mcsecure.lua` and `mcdevice.lua` next to this file): the display is paired
--- with the controller by a floppy disk holding its own key ("+ Pair" on the
+-- with the controller by a floppy disk holding its own key ("Devices & pairing" on the
 -- controller, then put the disk into a drive attached to this computer). Only
 -- messages signed with that key are accepted. Ctrl+T asks for the admin
 -- password, and booting from a disk is disabled.
@@ -943,9 +943,10 @@ local function printStatus()
     print("Menu board '" .. NAME .. "' on monitor (" .. SIDE .. ").")
     print("Paired with controller #" .. CONTROLLER .. ".")
   else
-    print("Not paired. On the controller choose '+ Pair',")
-    print("then put the pairing disk into a disk drive")
-    print("attached to this computer.")
+    print("Not paired. On the controller: Devices & pairing")
+    print("> + Pair device > Menu board. Then put the disk")
+    print("into a disk drive attached to this computer")
+    print("and restart it.")
   end
   if not modemName then printError("No ender/wireless modem attached - offline.") end
   print("Redstone on '" .. CONFIG.closedSide .. "' shows the closed screen.")

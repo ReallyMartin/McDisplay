@@ -133,9 +133,9 @@ if fs.exists("mccontrol.db") then
 else
   print("First start: you will choose the admin password.")
 end
-print("Pair displays with '+ Pair' and order terminals")
-print("with '+ Terminal', using a floppy disk: the disk")
-print("installs the program on the new computer itself.")
+print("Pair menu boards, order terminals and pockets in")
+print("Devices & pairing > + Pair device. A pairing floppy")
+print("sets up the new computer itself and is wiped after.")
 print()
 if ask("Start the controller now?") then
   shell.run("mccontrol")

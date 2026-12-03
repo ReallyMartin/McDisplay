@@ -137,7 +137,12 @@ function M.importPairingDisk(sec, file)
       local path = fs.combine(mount, file)
       local d = M.readTable(path)
       if M.validPairing(sec, d) and M.writeTable(file, d) then
-        fs.delete(path)
+        -- A used pairing disk is wiped completely, so it can't be copied later
+        for _, name in ipairs(fs.list(mount)) do
+          pcall(fs.delete, fs.combine(mount, name))
+        end
+        pcall(drv.setDiskLabel, nil)
+        if type(d.name) == "string" then pcall(os.setComputerLabel, "McDisplay: " .. d.name) end
         return d
       end
     end

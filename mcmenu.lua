@@ -339,9 +339,8 @@ end
 --   idleSeconds     lock after this long without input
 --   unlock(ui)      blocks until unlocked (shows its own screen)
 --   statusBar()     warning text for the bottom line, or nil
---   homeToolbar(ui)          extra buttons for the home screen
---   displayToolbar(ui, name) extra buttons on a display's screen
---   settingsRows(ui)         extra rows on the Setup screen
+--   homeRows(ui)     extra dashboard entries: { {label, info, fg, onClick}, ... }
+--   settingsRows(ui) extra rows on the Setup screen
 --
 -- A screen is { build = function(db) return view or nil end, scroll = n }.
 -- build returns nil when what it shows no longer exists (then the UI goes
@@ -441,9 +440,15 @@ function M.newUI(store, opts)
     return s
   end
 
-  -- The question is shortened first, so "(y/n)" always shows
+  -- Yes/no question: the question gets its own line above the prompt, so
+  -- the answer hint "(Y/N)" is never cut off
   local function confirm(question)
-    return prompt(fit(question, labelWidth() - 6) .. " (y/n)", ""):lower():sub(1, 1) == "y"
+    term.setCursorPos(1, H - 1)
+    term.setBackgroundColor(colors.gray)
+    term.setTextColor(colors.yellow)
+    term.clearLine()
+    term.write(" " .. fit(question .. "?", W - 2))
+    return prompt("(Y/N)", ""):lower():sub(1, 1) == "y"
   end
 
   -- Number prompt; returns nil (and sets the status) on empty/invalid input
@@ -567,7 +572,7 @@ function M.newUI(store, opts)
   -------------------------------------------------------------------------
   -- Screens
   -------------------------------------------------------------------------
-  local displaysScreen, displayScreen, displayItemsScreen
+  local homeScreen, displaysScreen, displayScreen, displayItemsScreen
   local catalogScreen, sectionScreen, itemScreen, settingsScreen
   local ordersScreen, historyScreen, newOrderScreen
 
@@ -605,25 +610,67 @@ function M.newUI(store, opts)
         }
       end
       if #rows == 0 then
-        rows[1] = { text = "No displays yet. Pair one on the controller.", fg = colors.lightGray }
+        rows[1] = { text = "None yet. Pair one in Devices & pairing", fg = colors.lightGray }
+        rows[2] = { text = "on the controller.", fg = colors.lightGray }
       end
-      local toolbar = {}
+      return {
+        title = "Menu boards & terminals",
+        toolbar = {
+          { "< Back", popScreen },
+          { "Close all", function() act("setAllClosed", { closed = true }) end, colors.red },
+          { "Open all", function() act("setAllClosed", { closed = false }) end, colors.green },
+        },
+        rows = rows,
+        help = "Click one to edit what it shows",
+      }
+    end }
+  end
+
+  -- Dashboard (start screen): one big entry per section
+  homeScreen = function()
+    return { build = function(db)
+      local rows = {}
+      local function entry(label, info, fg, open)
+        rows[#rows + 1] = {
+          cols = { { t = "> " .. label, w = 24 }, { t = info or "", rest = true } },
+          fg = fg, onClick = open,
+        }
+        rows[#rows + 1] = { text = "" }
+      end
       local orders = store.getOrders and store.getOrders()
       if orders then
         local n = #orders.open
-        toolbar[1] = { "Orders (" .. n .. ")", function() pushScreen(ordersScreen()) end,
-          n > 0 and colors.orange or nil }
+        entry("Orders", n == 0 and "none open" or (n .. " open"),
+          n > 0 and colors.orange or nil, function() pushScreen(ordersScreen()) end)
       end
+      local boards, terms, problems, closed = 0, 0, 0, 0
+      for name, d in pairs(db.displays) do
+        if M.isTerminal(d) then terms = terms + 1 else boards = boards + 1 end
+        if not store.isPaired(name) or not store.isOnline(name) then problems = problems + 1 end
+        if d.closed then closed = closed + 1 end
+      end
+      local info = boards .. " boards, " .. terms .. " terminals"
+      if problems > 0 then info = info .. ", " .. problems .. " offline" end
+      if closed > 0 then info = info .. ", " .. closed .. " closed" end
+      entry("Menu boards & terminals", info, problems > 0 and colors.red or nil,
+        function() pushScreen(displaysScreen()) end)
+      local items = 0
+      for _, s in ipairs(db.sections) do items = items + #s.items end
+      entry("Catalog", #db.sections .. " sections, " .. items .. " items", nil,
+        function() pushScreen(catalogScreen()) end)
+      for _, r in ipairs(extra(opts.homeRows)) do
+        entry(r.label, r.info, r.fg, r.onClick)
+      end
+      entry("Setup", "texts, page time, ...", nil,
+        function() pushScreen(settingsScreen()) end)
       return {
         title = opts.title,
-        toolbar = append(append(toolbar, extra(opts.homeToolbar)), {
+        toolbar = {
           { "Close all", function() act("setAllClosed", { closed = true }) end, colors.red },
           { "Open all", function() act("setAllClosed", { closed = false }) end, colors.green },
-          { "Catalog", function() pushScreen(catalogScreen()) end },
-          { "Setup", function() pushScreen(settingsScreen()) end },
-        }),
+        },
         rows = rows,
-        help = "Click one to edit it",
+        help = "Click a section to open it",
       }
     end }
   end
@@ -668,7 +715,7 @@ function M.newUI(store, opts)
         or store.isOnline(name) and "online" or "offline"
       return {
         title = name .. " (" .. state .. ")",
-        toolbar = append(append({
+        toolbar = append({
           { "< Back", popScreen },
           { d.closed and "CLOSED" or "OPEN", function()
             act("setClosed", { name = name, closed = not d.closed })
@@ -676,7 +723,7 @@ function M.newUI(store, opts)
           { "Footer", function()
             act("setFooter", { name = name, footer = prompt("Footer (empty=default)", d.footer or "") })
           end },
-        }, extra(opts.displayToolbar, name)), {
+        }, {
           { "Forget", function()
             if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
               popScreen()
@@ -1073,7 +1120,7 @@ function M.newUI(store, opts)
   end
 
   function ui.run()
-    if #stack == 0 then pushScreen(displaysScreen()) end
+    if #stack == 0 then pushScreen(homeScreen()) end
     local lastInput = os.epoch("utc")
     local refresh = os.startTimer(5)
     local dirty = true

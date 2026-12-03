@@ -1,7 +1,7 @@
 -- mcpocket.lua
 -- Pocket remote for the McDisplay control computer (mccontrol.lua).
 -- Runs on an advanced pocket computer with an ender modem. Installed by the
--- controller: Setup -> Pocket remotes -> + Pair pocket, with this pocket in
+-- controller: Devices & pairing -> + Pair device -> Pocket remote, with it in
 -- the controller's disk drive.
 --
 -- All changes are sent to the controller, which stays the one copy of the
@@ -61,7 +61,7 @@ local pair = dev.readTable(KEY_FILE)
 if type(pair) ~= "table" or type(pair.name) ~= "string"
     or type(pair.controllerId) ~= "number" or type(pair.wrapped) ~= "table" then
   return stop("Not paired. Put this pocket into the controller's disk drive and choose "
-    .. "Setup > Pocket remotes > + Pair pocket.")
+    .. "Devices & pairing > + Pair device > Pocket remote.")
 end
 
 ---------------------------------------------------------------------------

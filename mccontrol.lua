@@ -683,7 +683,7 @@ local function main()
     if not drv then return "Put the pocket computer into the disk drive" end
     local mount = drv.getMountPath()
     if not fs.exists(fs.combine(mount, POCKET_KEY)) then
-      return "That is not a paired pocket - use '+ Pair pocket'"
+      return "That is not a paired pocket - pair it with + Pair device"
     end
     local problem = copyFiles(mount, POCKET_FILES)
     if problem then return problem end
@@ -726,6 +726,8 @@ local function main()
     if not f then return "Could not write to the pocket" end
     f.write(textutils.serialize({ name = name, controllerId = os.getComputerID(), wrapped = wrapped }))
     f.close()
+    -- A pocket in the drive takes the disk label as its computer label
+    pcall(drv.setDiskLabel, "Pocket: " .. name)
 
     db.remotes[name] = { key = sec.toHex(key) }
     forgetDevice(name)
@@ -798,45 +800,6 @@ local function main()
     end
   end
 
-  local remotesScreen = function()
-    return { build = function()
-      local rows = {}
-      for _, name in ipairs(menu.sortedKeys(db.remotes)) do
-        rows[#rows + 1] = {
-          cols = { { t = name, w = 20 }, { t = remoteOnline(name) and "online" or "offline", w = 9 } },
-          fg = remoteOnline(name) and colors.white or colors.gray,
-          buttons = { { "Revoke", function()
-            if ui.confirm("Revoke pocket '" .. name .. "'") then
-              db.remotes[name] = nil
-              forgetDevice(name)
-              save()
-              ui.status = "Revoked: its messages are now rejected"
-            end
-          end } },
-        }
-      end
-      if #rows == 0 then
-        rows[1] = { text = "No pockets yet. Use '+ Pair pocket'.", fg = colors.lightGray }
-      end
-      return {
-        title = "Pocket remotes",
-        toolbar = {
-          { "< Back", ui.popScreen },
-          { "+ Pair pocket", function()
-            local name = ui.prompt("Pocket name", "")
-            if name == "" then return end
-            if #name > 32 then ui.status = "Name too long (max 32)"; return end
-            if db.remotes[name] and not ui.confirm("'" .. name .. "' exists. New key") then return end
-            ui.status = pairPocket(ui, name)
-          end },
-          { "Update pocket", function() ui.status = updatePocket() end },
-        },
-        rows = rows,
-        help = "Put the pocket into the drive to pair it",
-      }
-    end }
-  end
-
   -- Update status of every display, terminal and pocket
   local function updateStatus(name, kind)
     local r = release[kind]
@@ -852,44 +815,118 @@ local function main()
     return "out of date", colors.orange
   end
 
-  local updatesScreen = function()
+  local KIND_LABEL = { display = "menu board", terminal = "terminal", pocket = "pocket" }
+
+  -- Ask for a device name; nil when cancelled or invalid (status says why).
+  -- `existing(name)` tells whether re-pairing it needs a confirmation.
+  local function askName(label, existing)
+    local name = ui.prompt(label, "")
+    if name == "" then return nil end
+    if #name > 32 then ui.status = "Name too long (max 32)"; return nil end
+    if existing(name) and not ui.confirm("'" .. name .. "' exists. Give it a new key") then
+      return nil
+    end
+    return name
+  end
+
+  -- Chooser: what kind of device to pair, and how
+  local pairScreen = function()
+    local function pairWith(label, existing, pair)
+      return function()
+        local name = askName(label, existing)
+        if not name then return end
+        ui.status = pair(name)
+        ui.popScreen()
+      end
+    end
+    local function isDisplay(name) return db.displays[name] ~= nil end
+    local function isPocket(name) return db.remotes[name] ~= nil end
     return { build = function()
       local rows = {}
-      local function add(name, kind)
-        local s, c = updateStatus(name, kind)
-        rows[#rows + 1] = { cols = { { t = name, w = 20 }, { t = kind, w = 9 }, { t = s, w = 21 } }, fg = c }
+      local function option(title, how, fn)
+        rows[#rows + 1] = { cols = { { t = "> " .. title, w = 28 }, { t = how, rest = true } },
+          fg = colors.yellow, onClick = fn }
+        rows[#rows + 1] = { text = "" }
       end
-      for _, name in ipairs(menu.sortedKeys(db.displays)) do
-        add(name, db.displays[name].kind or "display")
-      end
-      for _, name in ipairs(menu.sortedKeys(db.remotes)) do add(name, "pocket") end
-      if #rows == 0 then rows[1] = { text = "Nothing paired yet.", fg = colors.lightGray } end
-      if not okUpd then
-        table.insert(rows, 1, { text = "mcupdate.lua missing - run the installer", fg = colors.red })
+      option("Menu board (display)", "makes a floppy disk",
+        pairWith("Menu board name", isDisplay, function(n) return pairDisplay(n, "display") end))
+      option("Order terminal (touch)", "makes a floppy disk",
+        pairWith("Terminal name", isDisplay, function(n) return pairDisplay(n, "terminal") end))
+      option("Pocket remote", "pocket goes into the drive",
+        pairWith("Pocket name", isPocket, function(n) return pairPocket(ui, n) end))
+      for _, line in ipairs({
+        "Menu board / terminal: put a floppy into the drive",
+        "here first. Then put the disk into a drive next to",
+        "the new computer and turn it on. The disk is wiped",
+        "once the device is set up.",
+      }) do
+        rows[#rows + 1] = { text = line, fg = colors.lightGray }
       end
       return {
-        title = "Device updates",
-        toolbar = {
-          { "< Back", ui.popScreen },
-          { "Check now", function()
-            sendHelloRequests()
-            ui.status = "Asked all displays and terminals"
-          end },
-          { "Make update disk", function() ui.status = makeUpdateDisk() end },
-        },
+        title = "Pair a new device",
+        toolbar = { { "< Back", ui.popScreen } },
         rows = rows,
-        help = "Devices update themselves from this computer",
+        help = "Click the kind of device",
       }
     end }
   end
 
-  -- Ask for a name and pair a display or terminal on the floppy
-  local function pairNew(u, kind)
-    local name = u.prompt(kind == "terminal" and "Terminal name" or "Display name", "")
-    if name == "" then return end
-    if #name > 32 then u.status = "Name too long (max 32)"; return end
-    if db.displays[name] and not u.confirm("'" .. name .. "' exists. New key") then return end
-    u.status = pairDisplay(name, kind)
+  -- Everything paired with this controller, in one place
+  local devicesScreen = function()
+    return { build = function()
+      local rows = {}
+      if not okUpd then
+        rows[1] = { text = "mcupdate.lua missing - run the installer", fg = colors.red }
+      end
+      local function add(name, kind, online, button)
+        local s, c = updateStatus(name, kind)
+        rows[#rows + 1] = {
+          cols = {
+            { t = name, w = 16 },
+            { t = KIND_LABEL[kind] or kind, w = 11 },
+            { t = s, rest = true },
+          },
+          fg = online and c or colors.gray,
+          buttons = { button },
+        }
+      end
+      for _, name in ipairs(menu.sortedKeys(db.displays)) do
+        local kind = db.displays[name].kind or "display"
+        add(name, kind, isOnline(name), { "New disk", function()
+          if ui.confirm("New pairing disk for '" .. name .. "' (old key stops working)") then
+            ui.status = pairDisplay(name, kind)
+          end
+        end })
+      end
+      for _, name in ipairs(menu.sortedKeys(db.remotes)) do
+        add(name, "pocket", remoteOnline(name), { "Revoke", function()
+          if ui.confirm("Revoke pocket '" .. name .. "'") then
+            db.remotes[name] = nil
+            forgetDevice(name)
+            save()
+            ui.status = "Revoked: its messages are now rejected"
+          end
+        end })
+      end
+      if #rows == 0 then
+        rows[1] = { text = "Nothing paired yet. Use '+ Pair device'.", fg = colors.lightGray }
+      end
+      return {
+        title = "Devices & pairing",
+        toolbar = {
+          { "< Back", ui.popScreen },
+          { "+ Pair device", function() ui.pushScreen(pairScreen()) end, colors.green },
+          { "Check updates", function()
+            sendHelloRequests()
+            ui.status = "Asked all menu boards and terminals"
+          end },
+          { "Update disk", function() ui.status = makeUpdateDisk() end },
+          { "Update pocket", function() ui.status = updatePocket() end },
+        },
+        rows = rows,
+        help = "Grey = offline. Devices update themselves from here.",
+      }
+    end }
   end
 
   ui = menu.newUI(store, {
@@ -901,26 +938,23 @@ local function main()
       if not modemName then return "No ender modem - displays not updated" end
       if rejected > 0 then return rejected .. " rejected (forged/replayed) messages" end
     end,
-    homeToolbar = function(u)
-      return {
-        { "+ Pair", function() pairNew(u, "display") end },
-        { "+ Terminal", function() pairNew(u, "terminal") end },
-      }
-    end,
-    displayToolbar = function(u, name)
-      return { { "Pair", function()
-        local d = db.displays[name]
-        if d and u.confirm("New key for '" .. name .. "' on the disk") then
-          u.status = pairDisplay(name, d.kind or "display")
-        end
-      end } }
+    homeRows = function(u)
+      local n, off = 0, 0
+      for name in pairs(db.displays) do
+        n = n + 1
+        if not isOnline(name) then off = off + 1 end
+      end
+      for name in pairs(db.remotes) do
+        n = n + 1
+        if not remoteOnline(name) then off = off + 1 end
+      end
+      return { { label = "Devices & pairing",
+        info = n .. " paired" .. (off > 0 and (", " .. off .. " offline") or ""),
+        onClick = function() u.pushScreen(devicesScreen()) end } }
     end,
     settingsRows = function(u)
       return {
-        { text = "Pocket remotes...", fg = colors.yellow,
-          onClick = function() u.pushScreen(remotesScreen()) end },
-        { text = "Device updates...", fg = colors.yellow,
-          onClick = function() u.pushScreen(updatesScreen()) end },
+        { text = "" },
         { text = "Change admin password", fg = colors.yellow, onClick = function()
           local old = u.prompt("Current password", "", "*")
           u.busy("Checking...")

@@ -9,7 +9,7 @@
 -- admin password, then `disk/startup`) it replaces the old pairing - the
 -- controller made the old key invalid when it wrote this disk.
 --
--- Update disk (all programs, no key; Setup -> Device updates -> Make update
+-- Update disk (all programs, no key; Devices & pairing -> Update
 -- disk): on a paired computer, stop the program with Ctrl+T and the admin
 -- password, then type `disk/startup`. It updates the program that is
 -- installed (terminal or display) and keeps the pairing.
@@ -35,7 +35,7 @@ elseif paired then
   PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or "mcdisplay"
 else
   printError("This disk has no pairing key. For a new device, make a")
-  printError("pairing disk on the controller ('+ Pair' / '+ Terminal').")
+  printError("pairing disk on the controller (Devices & pairing).")
   return
 end
 local KIND = PROGRAM == "mcterminal" and "Terminal" or "Display"
@@ -89,10 +89,35 @@ else
 end
 print("Wrote startup.lua")
 
--- A labelled computer keeps its files when it is broken and picked up
-if not os.getComputerLabel() then
+-- A labelled computer keeps its files when it is broken and picked up.
+-- A pairing names the computer after its device name.
+local pairedName
+if diskKey then
+  local f = fs.open(KEY_FILE, "r")
+  if f then
+    local d = textutils.unserialize(f.readAll())
+    f.close()
+    if type(d) == "table" and type(d.name) == "string" then pairedName = d.name end
+  end
+end
+if pairedName then
+  os.setComputerLabel((KIND == "Terminal" and "Terminal: " or "Menu board: ") .. pairedName)
+  print("Label: " .. os.getComputerLabel())
+elseif not os.getComputerLabel() then
   os.setComputerLabel("McDisplay " .. KIND .. " " .. os.getComputerID())
   print("Label: " .. os.getComputerLabel())
+end
+
+-- A used pairing disk is wiped, so nobody can copy it later. (Update disks
+-- hold no key and are kept for the next device.)
+if diskKey then
+  for _, name in ipairs(fs.list(diskDir)) do
+    pcall(fs.delete, fs.combine(diskDir, name))
+  end
+  for _, drv in ipairs({ peripheral.find("drive") }) do
+    if drv.getMountPath() == diskDir then pcall(drv.setDiskLabel, nil) end
+  end
+  print("Pairing disk wiped - it is blank now.")
 end
 
 print()

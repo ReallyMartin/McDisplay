@@ -12,7 +12,7 @@
 -- "terminal" there. Sold-out items can't be ordered.
 --
 -- Security (needs `mcsecure.lua` and `mcdevice.lua`): paired with the
--- controller by a floppy disk ("+ Terminal" on the controller). Every message
+-- controller by a floppy disk ("Devices & pairing" on the controller). Every message
 -- is signed with this terminal's own key and replay-protected; the controller
 -- never trusts names or prices from the terminal. Ctrl+T asks for the admin
 -- password, and booting from a disk is disabled.
@@ -296,9 +296,57 @@ local function bigNumber(n, y)
   end
 end
 
-local function headerBar(title, rows)
-  fill(1, 1, W, rows, C_BRAND)
-  center(math.floor((rows + 1) / 2), title, C_TEXT, C_BRAND)
+-- Golden arches logo in block pixels
+local LOGO_BIG   = { " ### ### ", "#   #   #", "#   #   #", "#   #   #", "#   #   #" }
+local LOGO_SMALL = { " # # ", "# # #", "# # #" }
+
+local function drawLogo(art, x, y, px)
+  for r, line in ipairs(art) do
+    for c = 1, #line do
+      if line:sub(c, c) == "#" then fill(x + (c - 1) * px, y + r - 1, px, 1, C_GOLD) end
+    end
+  end
+end
+
+-- Red header with the logo; returns the first row below it.
+-- big (welcome screen): large logo with the title underneath.
+-- Otherwise a small logo left of the title (a gold "M" on small monitors).
+local function headerBar(title, big)
+  if big and H >= 24 then
+    fill(1, 1, W, 9, C_BRAND)
+    local px = W >= 24 and 2 or 1
+    drawLogo(LOGO_BIG, math.floor((W - #LOGO_BIG[1] * px) / 2) + 1, 2, px)
+    center(8, title, C_TEXT, C_BRAND)
+    return 10
+  elseif H >= 20 then
+    fill(1, 1, W, 3, C_BRAND)
+    drawLogo(LOGO_SMALL, 2, 1, 1)
+    local s = fit(title, W - 14)
+    text(math.floor((W - #s) / 2) + 1, 2, s, C_TEXT, C_BRAND)
+    return 4
+  end
+  fill(1, 1, W, 1, C_BRAND)
+  text(2, 1, "M", C_GOLD, C_BRAND)
+  local s = fit(title, W - 8)
+  text(math.floor((W - #s) / 2) + 1, 1, s, C_TEXT, C_BRAND)
+  return 2
+end
+
+-- Splits text into lines of at most w characters, at spaces where possible
+local function wrap(s, w)
+  local lines, line = {}, ""
+  for word in tostring(s):gmatch("%S+") do
+    while #word > w do        -- a word longer than a line is cut
+      if line ~= "" then lines[#lines + 1] = line; line = "" end
+      lines[#lines + 1] = word:sub(1, w)
+      word = word:sub(w + 1)
+    end
+    if line == "" then line = word
+    elseif #line + 1 + #word <= w then line = line .. " " .. word
+    else lines[#lines + 1] = line; line = word end
+  end
+  if line ~= "" then lines[#lines + 1] = line end
+  return lines
 end
 
 -- Scrolling list between rows top..bottom; rowFn(index, y) draws one entry
@@ -368,8 +416,14 @@ end
 local placeOrder   -- defined with the network code
 
 local function drawWelcome()
-  local mid = math.floor(H / 2)
-  headerBar(VIEW.title, 3)
+  local top = headerBar(VIEW.title, true)
+  -- Footer (slogan): wrapped onto up to 3 lines at the bottom
+  local foot = VIEW.footer and wrap(VIEW.footer, W - 2) or {}
+  while #foot > 3 do foot[#foot] = nil end
+  local footTop = H - #foot + 1
+  for i, line in ipairs(foot) do center(footTop + i - 1, line, C_MUTED, C_BOARD) end
+
+  local mid = math.floor((top + footTop - 1) / 2)
   if closedNow() then
     center(mid - 1, VIEW.closedText or "Closed", C_GOLD, C_BOARD)
     center(mid + 1, VIEW.closedSubtext or "", C_TEXT, C_BOARD)
@@ -377,30 +431,33 @@ local function drawWelcome()
   else
     local start = function() screen, tab, scroll = "menu", 1, 0 end
     onTouch(1, 1, W, H, start)    -- anywhere
-    local y = 5
+    local y = top + 1
     for _, s in ipairs(VIEW.subtitle) do
-      if y < mid - 2 then center(y, s, C_MUTED, C_BOARD); y = y + 1 end
+      for _, line in ipairs(wrap(s, W - 2)) do
+        if y < mid - 2 then center(y, line, C_MUTED, C_BOARD); y = y + 1 end
+      end
     end
     local bw = math.min(W - 4, 30)
     button(math.floor((W - bw) / 2) + 1, mid - 1, bw, 3, "Touch to order", C_GOLD, C_BOARD, start)
   end
-  if VIEW.footer then center(H, VIEW.footer, C_MUTED, C_BOARD) end
 end
 
 local function drawMenu()
-  headerBar(VIEW.title, 1)
+  local top = headerBar(VIEW.title)
   local sections = VIEW.sections
   tab = math.max(1, math.min(tab, #sections))
 
-  -- Section tabs, wrapping onto more rows
-  local x, y = 2, 3
+  -- Section tabs (whole titles, one space of padding each side), wrapping
+  -- onto more rows when they don't fit next to each other
+  local x, y = 2, top + 1
   for i, s in ipairs(sections) do
-    local label = fit(" " .. s.title .. " ", W - 2)
-    if x > 2 and x + #label - 1 > W - 1 then x, y = 2, y + 1 end
+    local label = fit(s.title, W - 4)
+    local w = #label + 2
+    if x > 2 and x + w - 1 > W - 1 then x, y = 2, y + 1 end
     local active = i == tab
-    button(x, y, #label, 1, label, active and C_GOLD or C_LINE, active and C_BOARD or C_TEXT,
+    button(x, y, w, 1, label, active and C_GOLD or C_LINE, active and C_BOARD or C_TEXT,
       function() tab, scroll = i, 0 end)
-    x = x + #label + 1
+    x = x + w + 1
   end
 
   local items = sections[tab] and sections[tab].items or {}
@@ -431,8 +488,8 @@ local function drawMenu()
 end
 
 local function drawReview()
-  headerBar("Your order", 1)
-  list(#cart, 3, H - 5, function(idx, ry)
+  local top = headerBar("Your order")
+  list(#cart, top + 1, H - 5, function(idx, ry)
     local l = cart[idx]
     local lineS = money(l.price * l.qty)
     local plusX = W - #lineS - 5
@@ -451,7 +508,7 @@ end
 
 local function drawDone()
   local mid = math.floor(H / 2)
-  headerBar("Thank you!", 1)
+  headerBar("Thank you!")
   center(mid - 5, "Your order number", C_TEXT, C_BOARD)
   bigNumber(doneNo, mid - 3)
   center(mid + 3, "Please wait at the counter", C_TEXT, C_BOARD)
@@ -461,7 +518,7 @@ end
 
 local function drawMessage()
   local mid = math.floor(H / 2)
-  headerBar(VIEW.title, 1)
+  headerBar(VIEW.title)
   center(mid - 1, msgText or "", C_GOLD, C_BOARD)
   center(mid + 1, "Touch to go back", C_MUTED, C_BOARD)
   onTouch(1, 1, W, H, function() screen, scroll = msgBack or "welcome", 0 end)
@@ -482,7 +539,7 @@ local function draw()
   elseif screen == "menu" then drawMenu()
   elseif screen == "review" then drawReview()
   elseif screen == "sending" then
-    headerBar(VIEW.title, 1)
+    headerBar(VIEW.title)
     center(math.floor(H / 2), "Sending your order...", C_TEXT, C_BOARD)
   elseif screen == "done" then drawDone()
   else drawMessage() end
@@ -605,9 +662,10 @@ local function printStatus()
     print("Order terminal '" .. NAME .. "' on monitor (" .. tostring(SIDE) .. ").")
     print("Paired with controller #" .. CONTROLLER .. ".")
   else
-    print("Not paired. On the controller choose '+ Terminal',")
-    print("then put the pairing disk into a disk drive")
-    print("attached to this computer.")
+    print("Not paired. On the controller: Devices & pairing")
+    print("> + Pair device > Order terminal. Then put the disk")
+    print("into a disk drive attached to this computer")
+    print("and restart it.")
   end
   if not modemName then printError("No ender/wireless modem - can't send orders.") end
   print("Redstone on '" .. CONFIG.closedSide .. "' stops ordering.")
