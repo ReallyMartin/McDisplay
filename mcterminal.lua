@@ -513,20 +513,20 @@ local function drawMenu()
     local prefix = q and (q .. "x ") or ""
     -- Right side: price, then [-] (only once it is in the cart) and [+];
     -- the space for [-] is always kept so the prices stay in one column
-    local nameW = W - 2 - 10 - 1 - #priceS - 1
+    local nameW = W - 2 - 12 - 1 - #priceS - 1
     text(2, ry, prefix, C_GOLD, C_BOARD)
     text(2 + #prefix, ry, fit(it.name, nameW - #prefix), C_TEXT, C_BOARD)
-    text(W - 11 - #priceS, ry, priceS, C_GOLD, C_BOARD)
-    onTouch(1, ry, W - 11, ry, add)
+    text(W - 13 - #priceS, ry, priceS, C_GOLD, C_BOARD)
+    onTouch(1, ry, W - 13, ry, add)
     if q then
       local remove = function()
         for _, l in ipairs(cart) do
           if l.id == it.id then changeQty(l, -1); break end
         end
       end
-      button(W - 9, ry, 4, 1, "-", C_BRAND, C_TEXT, remove)
+      button(W - 11, ry, 5, 1, "-", C_BRAND, C_TEXT, remove)
     end
-    button(W - 4, ry, 4, 1, "+", C_GO, C_TEXT, add)
+    button(W - 5, ry, 5, 1, "+", C_GO, C_TEXT, add)
   end)
 
   local n, total = cartTotals()
