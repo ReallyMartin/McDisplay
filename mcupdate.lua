@@ -29,6 +29,7 @@ M.BAD     = "mcupdate.bad"       -- version that was rolled back
 M.KINDS = {
   display  = { "mcdisplay.lua", "mcsecure.lua", "mcdevice.lua", "mcupdate.lua" },
   terminal = { "mcterminal.lua", "mcsecure.lua", "mcdevice.lua", "mcupdate.lua" },
+  status   = { "mcstatus.lua", "mcsecure.lua", "mcdevice.lua", "mcupdate.lua" },
   pocket   = { "mcpocket.lua", "mcmenu.lua", "mcsecure.lua", "mcdevice.lua",
                "mcupdate.lua" },
 }

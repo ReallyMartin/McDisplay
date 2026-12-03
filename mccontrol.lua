@@ -360,10 +360,20 @@ local function main()
     lastOrderAt[name] = nil
   end
 
+  -- What an order status board shows: numbers and their status, no contents
+  local function boardState()
+    local list = {}
+    for _, o in ipairs(orders.open) do
+      list[#list + 1] = { no = o.no, status = o.status }
+    end
+    return { title = db.global.title, orders = list }
+  end
+
   local function pushTo(name)
     local d = db.displays[name]
     if not d then return end
-    local msg = { type = "state", menu = menu.resolve(db, d) }
+    local msg = { type = "state" }
+    if menu.isStatusBoard(d) then msg.board = boardState() else msg.menu = menu.resolve(db, d) end
     local tag = dev.adminTag(sec, db.admin)
     if devAdmin[name] ~= nil and devAdmin[name] ~= tag then
       msg.admin = db.admin
@@ -374,6 +384,13 @@ local function main()
 
   local function pushAll()
     for name in pairs(db.displays) do pushTo(name) end
+  end
+
+  -- After any order change: the status boards show the new state
+  local function pushBoards()
+    for name, d in pairs(db.displays) do
+      if menu.isStatusBoard(d) then pushTo(name) end
+    end
   end
 
   -- What pockets see: everything except keys and the password hash
@@ -416,6 +433,20 @@ local function main()
       if not finishOrder(args.no, args.status) then return false, "That order is no longer open" end
       return true
     end,
+    -- received ("open") -> "preparing" -> "ready" (shown on status boards)
+    setOrderStatus = function(args)
+      if args.status ~= "open" and args.status ~= "preparing" and args.status ~= "ready" then
+        return false, "Bad value"
+      end
+      for _, o in ipairs(orders.open) do
+        if o.no == args.no then
+          o.status = args.status
+          saveOrders()
+          return true
+        end
+      end
+      return false, "That order is no longer open"
+    end,
     clearHistory = function()
       orders.history = {}
       saveOrders()
@@ -429,6 +460,7 @@ local function main()
     if type(action) == "string" and orderActions[action] and type(args) == "table" then
       local ok, res = orderActions[action](args, source or "Register")
       if not ok then return false, res end
+      pushBoards()
       broadcastSnapshots()
       os.queueEvent("mc_redraw")
       return true, nil, res
@@ -494,7 +526,7 @@ local function main()
         type = "order_result", req = msg.req, ok = ok,
         no = ok and res or nil, err = (not ok) and res or nil,
       })
-      if ok then broadcastSnapshots() end
+      if ok then pushBoards(); broadcastSnapshots() end
     end
     if not wasOnline then broadcastSnapshots() end
     return true
@@ -576,7 +608,7 @@ local function main()
     return db.displays[name] ~= nil
   end
 
-  local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua" }
+  local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua", status = "mcstatus.lua" }
 
   -- Copy files { {from here, to name on mount}, ... }. Checks that all exist
   -- and fit before writing anything. Returns nil or a problem.
@@ -666,6 +698,7 @@ local function main()
     local problem = copyFiles(mount, {
       { "mcdisplay.lua", "mcdisplay.lua" },
       { "mcterminal.lua", "mcterminal.lua" },
+      { "mcstatus.lua", "mcstatus.lua" },
       { "mcsecure.lua", "mcsecure.lua" },
       { "mcdevice.lua", "mcdevice.lua" },
       { "mcupdate.lua", "mcupdate.lua" },
@@ -815,7 +848,8 @@ local function main()
     return "out of date", colors.orange
   end
 
-  local KIND_LABEL = { display = "menu board", terminal = "terminal", pocket = "pocket" }
+  local KIND_LABEL = { display = "menu board", terminal = "terminal", status = "status board",
+    pocket = "pocket" }
 
   -- Ask for a device name; nil when cancelled or invalid (status says why).
   -- `existing(name)` tells whether re-pairing it needs a confirmation.
@@ -852,10 +886,12 @@ local function main()
         pairWith("Menu board name", isDisplay, function(n) return pairDisplay(n, "display") end))
       option("Order terminal (touch)", "makes a floppy disk",
         pairWith("Terminal name", isDisplay, function(n) return pairDisplay(n, "terminal") end))
+      option("Order status board", "makes a floppy disk",
+        pairWith("Status board name", isDisplay, function(n) return pairDisplay(n, "status") end))
       option("Pocket remote", "pocket goes into the drive",
         pairWith("Pocket name", isPocket, function(n) return pairPocket(ui, n) end))
       for _, line in ipairs({
-        "Menu board / terminal: put a floppy into the drive",
+        "Boards / terminal: put a floppy into the drive",
         "here first. Then put the disk into a drive next to",
         "the new computer and turn it on. The disk is wiped",
         "once the device is set up.",

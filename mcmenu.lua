@@ -52,14 +52,22 @@ function M.newId(db, prefix)
   return prefix .. db.nextId
 end
 
--- kind: "display" (menu board, the default) or "terminal" (order kiosk)
+-- kind: "display" (menu board, the default), "terminal" (order kiosk) or
+-- "status" (order status board: shows open orders, no menu)
 function M.newDisplay(db, kind)
   local secs = {}
-  for _, s in ipairs(db.sections) do secs[#secs + 1] = s.id end
+  if kind ~= "status" then
+    for _, s in ipairs(db.sections) do secs[#secs + 1] = s.id end
+  end
   return { closed = false, sections = secs, hidden = {}, kind = kind or "display" }
 end
 
 function M.isTerminal(d) return d ~= nil and d.kind == "terminal" end
+function M.isStatusBoard(d) return d ~= nil and d.kind == "status" end
+
+-- Order status: "open" (received) -> "preparing" -> "ready"
+M.ORDER_STATUS = { open = "RECEIVED", preparing = "PREPARING", ready = "READY" }
+M.NEXT_STATUS  = { open = "preparing", preparing = "ready" }
 
 function M.money(db, v)
   return db.global.currency .. string.format("%.2f", v or 0)
@@ -221,7 +229,9 @@ function A.addSection(db, a)
   if not isText(a.title, 40) then return false, "Bad title" end
   local s = { id = M.newId(db, "s"), title = a.title, items = {} }
   db.sections[#db.sections + 1] = s
-  for _, d in pairs(db.displays) do d.sections[#d.sections + 1] = s.id end
+  for _, d in pairs(db.displays) do
+    if not M.isStatusBoard(d) then d.sections[#d.sections + 1] = s.id end
+  end
   return true, "all"
 end
 
@@ -612,15 +622,17 @@ function M.newUI(store, opts)
         local d = db.displays[name]
         local paired, on = store.isPaired(name), store.isOnline(name)
         local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
-        local open = d.closed and "CLOSED" or "OPEN"
-        local kind = M.isTerminal(d) and "terminal" or (#d.sections .. " sect.")
+        local board = M.isStatusBoard(d)    -- shows orders: no open/closed
+        local open = board and "orders" or (d.closed and "CLOSED" or "OPEN")
+        local kind = M.isTerminal(d) and "terminal" or board and "status"
+          or (#d.sections .. " sect.")
         local row = {
           fg = not paired and colors.red or not on and colors.gray
-            or (d.closed and colors.orange or colors.white),
+            or ((d.closed and not board) and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
-          buttons = { { d.closed and "Open" or "Close", function()
+          buttons = not board and { { d.closed and "Open" or "Close", function()
             act("setClosed", { name = name, closed = not d.closed })
-          end } },
+          end } } or nil,
         }
         if NARROW then
           -- name with its button, then the details below it
@@ -662,17 +674,24 @@ function M.newUI(store, opts)
       end
       local orders = store.getOrders and store.getOrders()
       if orders then
-        local n = #orders.open
-        entry("Orders", n == 0 and "none open" or (n .. " open"),
+        local n, ready = #orders.open, 0
+        for _, o in ipairs(orders.open) do
+          if o.status == "ready" then ready = ready + 1 end
+        end
+        entry("Orders", n == 0 and "none open"
+          or (n .. " open" .. (ready > 0 and (", " .. ready .. " ready") or "")),
           n > 0 and colors.orange or nil, function() pushScreen(ordersScreen()) end)
       end
-      local boards, terms, problems, closed = 0, 0, 0, 0
+      local boards, terms, status, problems, closed = 0, 0, 0, 0, 0
       for name, d in pairs(db.displays) do
-        if M.isTerminal(d) then terms = terms + 1 else boards = boards + 1 end
+        if M.isTerminal(d) then terms = terms + 1
+        elseif M.isStatusBoard(d) then status = status + 1
+        else boards = boards + 1 end
         if not store.isPaired(name) or not store.isOnline(name) then problems = problems + 1 end
-        if d.closed then closed = closed + 1 end
+        if d.closed and not M.isStatusBoard(d) then closed = closed + 1 end
       end
       local info = boards .. " boards, " .. terms .. " terminals"
+      if status > 0 then info = info .. ", " .. status .. " status" end
       if problems > 0 then info = info .. ", " .. problems .. " offline" end
       if closed > 0 then info = info .. ", " .. closed .. " closed" end
       entry("Menu boards & terminals", info, problems > 0 and colors.red or nil,
@@ -711,6 +730,31 @@ function M.newUI(store, opts)
     return { build = function(db)
       local d = db.displays[name]
       if not d then return nil end
+      if M.isStatusBoard(d) then
+        -- Nothing to set up: it shows the open orders and their status
+        local state = not store.isPaired(name) and "not paired"
+          or store.isOnline(name) and "online" or "offline"
+        return {
+          title = name .. " (" .. state .. ")",
+          toolbar = {
+            { "< Back", popScreen },
+            { "Orders", function() pushScreen(ordersScreen()) end },
+            { "Forget", function()
+              if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
+                popScreen()
+              end
+            end },
+          },
+          rows = {
+            { text = "Order status board.", fg = colors.yellow },
+            { text = "" },
+            { text = "Shows the open orders as", fg = colors.lightGray },
+            { text = "RECEIVED, PREPARING, READY.", fg = colors.lightGray },
+            { text = "Change the status in Orders.", fg = colors.lightGray },
+          },
+          help = "Status board",
+        }
+      end
       local rows = {}
       -- Shown sections, in display order
       for _, sid in ipairs(d.sections) do
@@ -976,30 +1020,51 @@ function M.newUI(store, opts)
       local rows = {}
       for _, ord in ipairs(o.open) do
         local no = ord.no
-        -- Narrow screens drop the extra columns, so the total moves up front
-        local head = W < 40
-          and ("#" .. no .. " " .. M.money(db, ord.total) .. " " .. tostring(ord.terminal))
-          or ("#" .. no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal))
-        rows[#rows + 1] = {
-          cols = {
-            { t = head, w = 26 },
-            { t = M.money(db, ord.total), w = 10 },
-          },
-          fg = colors.yellow,
-          buttons = {
-            { "Done", function()
-              if act("finishOrder", { no = no, status = "done" }) then
-                ui.status = "Order #" .. no .. " done"
-              end
-            end },
-            { W < 40 and "X" or "Cancel", function()
-              if confirm("Cancel order #" .. no)
-                  and act("finishOrder", { no = no, status = "cancelled" }) then
-                ui.status = "Order #" .. no .. " cancelled"
-              end
-            end },
-          },
+        local st = M.ORDER_STATUS[ord.status] and ord.status or "open"
+        local nextSt = M.NEXT_STATUS[st]
+        -- One button for the next step: Start -> Ready -> Done (collected)
+        local step
+        if nextSt then
+          step = { nextSt == "preparing" and "Start" or "Ready", function()
+            if act("setOrderStatus", { no = no, status = nextSt }) then
+              ui.status = "Order #" .. no .. ": " .. M.ORDER_STATUS[nextSt]:lower()
+            end
+          end }
+        else
+          step = { "Done", function()
+            if act("finishOrder", { no = no, status = "done" }) then
+              ui.status = "Order #" .. no .. " collected"
+            end
+          end }
+        end
+        local buttons = {
+          step,
+          { NARROW and "X" or "Cancel", function()
+            if confirm("Cancel order #" .. no)
+                and act("finishOrder", { no = no, status = "cancelled" }) then
+              ui.status = "Order #" .. no .. " cancelled"
+            end
+          end },
         }
+        local fg = st == "ready" and colors.lime or st == "preparing" and colors.orange or colors.yellow
+        if NARROW then
+          -- "#12 READY [Done][X]", then total, source and time below
+          rows[#rows + 1] = { text = "#" .. no .. " " .. M.ORDER_STATUS[st], fg = fg, buttons = buttons }
+          rows[#rows + 1] = {
+            text = "  " .. M.money(db, ord.total) .. " " .. tostring(ord.terminal) .. " " .. clock(ord.time),
+            fg = colors.white,
+          }
+        else
+          rows[#rows + 1] = {
+            cols = {
+              { t = "#" .. no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal), w = 24 },
+              { t = M.ORDER_STATUS[st], w = 10 },
+              { t = M.money(db, ord.total), w = 10 },
+            },
+            fg = fg,
+            buttons = buttons,
+          }
+        end
         for _, l in ipairs(ord.items) do
           rows[#rows + 1] = {
             cols = {
@@ -1019,7 +1084,7 @@ function M.newUI(store, opts)
           { "History", function() pushScreen(historyScreen()) end },
         },
         rows = rows,
-        help = "Oldest first, updates live",
+        help = "Start > Ready > Done (collected)",
       }
     end }
   end

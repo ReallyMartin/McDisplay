@@ -15,7 +15,7 @@
 -- installed (terminal or display) and keeps the pairing.
 
 local KEY_FILE = "mcdisplay.key"
-local PROGRAMS = { "mcdisplay", "mcterminal" }
+local PROGRAMS = { "mcdisplay", "mcterminal", "mcstatus" }
 
 local diskDir = fs.getDir(shell.getRunningProgram())
 local function onDisk(name) return fs.exists(fs.combine(diskDir, name)) end
@@ -30,15 +30,18 @@ term.setCursorPos(1, 1)
 -- Which program: a pairing disk decides; an update disk keeps what is here
 local PROGRAM
 if diskKey then
-  PROGRAM = onDisk("mcterminal.lua") and "mcterminal" or "mcdisplay"
+  PROGRAM = onDisk("mcterminal.lua") and "mcterminal" or onDisk("mcstatus.lua") and "mcstatus"
+    or "mcdisplay"
 elseif paired then
-  PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or "mcdisplay"
+  PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or fs.exists("mcstatus.lua") and "mcstatus"
+    or "mcdisplay"
 else
   printError("This disk has no pairing key. For a new device, make a")
   printError("pairing disk on the controller (Devices & pairing).")
   return
 end
-local KIND = PROGRAM == "mcterminal" and "Terminal" or "Display"
+local KIND = PROGRAM == "mcterminal" and "Terminal" or PROGRAM == "mcstatus" and "Status board"
+  or "Display"
 
 print("McDisplay - " .. KIND:lower() .. (diskKey and " pairing" or " update") .. " from disk")
 print()
@@ -101,7 +104,8 @@ if diskKey then
   end
 end
 if pairedName then
-  os.setComputerLabel((KIND == "Terminal" and "Terminal: " or "Menu board: ") .. pairedName)
+  local prefix = KIND == "Display" and "Menu board" or KIND
+  os.setComputerLabel(prefix .. ": " .. pairedName)
   print("Label: " .. os.getComputerLabel())
 elseif not os.getComputerLabel() then
   os.setComputerLabel("McDisplay " .. KIND .. " " .. os.getComputerID())

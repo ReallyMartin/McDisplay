@@ -18,6 +18,7 @@ local FILES = {
   "mcdevice.lua",    -- shared helpers: files, modem, pairing (everyone)
   "mcdisplay.lua",   -- display program (copied onto pairing disks)
   "mcterminal.lua",  -- order terminal program (copied onto pairing disks)
+  "mcstatus.lua",    -- order status board program (copied onto pairing disks)
   "mcdisk.lua",      -- display/terminal installer (startup.lua on pairing disks)
   "mcupdate.lua",    -- automatic updates (everyone)
   "mcboot.lua",      -- startup.lua on devices (rolls back failed updates)
