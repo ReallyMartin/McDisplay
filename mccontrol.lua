@@ -10,6 +10,12 @@
 -- their menu the same way and send signed orders back. Orders are checked
 -- against what that terminal offers, priced here, numbered, kept in
 -- `mccontrol.orders` and listed under "Orders" (optional speaker chime).
+-- Pockets see the orders too, and the controller and pockets can take
+-- orders by hand ("+ New order", the register).
+--
+-- Automatic updates: the device programs on this computer are the release.
+-- Devices report their version in every hello and download a newer one in
+-- signed chunks (mcupdate.lua); mcboot.lua rolls back a version that fails.
 --
 -- Needs an advanced computer, an ender/wireless modem, a disk drive (for
 -- pairing) and `mcsecure.lua`, `mcmenu.lua` (and `mcpocket.lua` to install on
@@ -185,7 +191,21 @@ local function main()
   local ui                             -- set further down
 
   -------------------------------------------------------------------------
-  -- Orders (kept apart from the db, so pockets never receive them)
+  -- Automatic updates: the programs on this computer are the release that
+  -- displays, terminals and pockets download (see mcupdate.lua)
+  -------------------------------------------------------------------------
+  local okUpd, upd = pcall(dofile, programFile("mcupdate.lua"))
+  local release = {}
+  if okUpd then
+    local okRel, rel = pcall(upd.release, sec, PROGRAM_DIR)
+    if okRel then release = rel end
+  end
+  -- name -> version the device reported (false = program without updates),
+  -- version it rolled back, { percent, time } of a running download
+  local devVer, devBad, devProgress = {}, {}, {}
+
+  -------------------------------------------------------------------------
+  -- Orders (own file, not in the db; pockets get them in the snapshot)
   -------------------------------------------------------------------------
   local function today() return os.date("%Y-%m-%d") end
 
@@ -229,31 +249,24 @@ local function main()
     if sp then pcall(sp.playNote, "bell", 3, 20) end
   end
 
-  local lastOrderAt, lastReq = {}, {}  -- per terminal
+  local lastOrderAt, lastReq = {}, {}  -- per source (terminal or register)
 
-  -- Check an order from terminal `name` against what that terminal offers.
-  -- Names and prices come from the catalog, never from the message.
-  -- Returns true, number | false, reason
-  local function placeOrder(name, d, msg)
-    local prev = lastReq[name]
-    if prev and prev.req == msg.req then return true, prev.no end  -- resent: same order
-    if type(msg.req) ~= "number" or type(msg.items) ~= "table" then return false, "Bad order" end
-
-    local offered = menu.resolve(db, d)
-    if d.closed then return false, "Ordering is closed" end
+  -- Check and record an order. `avail` maps item id -> item that may be
+  -- ordered; names and prices come from there, never from the message.
+  -- `o` = { items = {{id, qty}}, total, req }. Returns true, number | false, reason
+  local function addOrder(source, avail, o, minGap)
+    local prev = lastReq[source]
+    if prev and prev.req == o.req then return true, prev.no end  -- resent: same order
+    if type(o.req) ~= "number" or type(o.items) ~= "table" then return false, "Bad order" end
     if #orders.open >= MAX_OPEN then return false, "Too many open orders - please wait" end
     local now = os.epoch("utc")
-    if lastOrderAt[name] and now - lastOrderAt[name] < ORDER_GAP * 1000 then
+    if minGap and lastOrderAt[source] and now - lastOrderAt[source] < minGap * 1000 then
       return false, "Please wait a moment"
     end
-    if #msg.items < 1 or #msg.items > 20 then return false, "Bad order" end
+    if #o.items < 1 or #o.items > 20 then return false, "Bad order" end
 
-    local avail = {}
-    for _, s in ipairs(offered.sections) do
-      for _, it in ipairs(s.items) do avail[it.id] = it end
-    end
     local lines, total, seen = {}, 0, {}
-    for _, l in ipairs(msg.items) do
+    for _, l in ipairs(o.items) do
       if type(l) ~= "table" or type(l.id) ~= "string" or seen[l.id] then return false, "Bad order" end
       local qty = l.qty
       if type(qty) ~= "number" or qty ~= math.floor(qty) or qty < 1 or qty > 20 then
@@ -266,20 +279,44 @@ local function main()
       total = total + it.price * qty
     end
     total = math.floor(total * 100 + 0.5) / 100
-    if type(msg.total) ~= "number" or math.abs(msg.total - total) > 0.001 then
+    if type(o.total) ~= "number" or math.abs(o.total - total) > 0.001 then
       return false, "Prices changed - check your order"
     end
 
     local no = orders.nextNo
     orders.nextNo = no % 999 + 1
     orders.open[#orders.open + 1] = {
-      no = no, terminal = name, time = now, items = lines, total = total, status = "open",
+      no = no, terminal = source, time = now, items = lines, total = total, status = "open",
     }
     saveOrders()
-    lastOrderAt[name], lastReq[name] = now, { req = msg.req, no = no }
+    lastOrderAt[source], lastReq[source] = now, { req = o.req, no = no }
     chime()
-    if ui then ui.status = "New order #" .. no .. " (" .. name .. ")" end
+    if ui then ui.status = "New order #" .. no .. " (" .. source .. ")" end
+    os.queueEvent("mc_redraw")
     return true, no
+  end
+
+  -- From a terminal: only what that terminal offers, while it is open
+  local function placeOrder(name, d, msg)
+    if d.closed and not (lastReq[name] and lastReq[name].req == msg.req) then
+      return false, "Ordering is closed"
+    end
+    local avail = {}
+    for _, s in ipairs(menu.resolve(db, d).sections) do
+      for _, it in ipairs(s.items) do avail[it.id] = it end
+    end
+    return addOrder(name, avail, msg, ORDER_GAP)
+  end
+
+  -- At the register (controller or pocket): the whole catalog, minus sold out
+  local function registerOrder(source, args)
+    local avail = {}
+    for _, s in ipairs(db.sections) do
+      for _, it in ipairs(s.items) do
+        if not it.soldOut then avail[it.id] = it end
+      end
+    end
+    return addOrder(source, avail, args, nil)
   end
 
   -- Move an open order to the history as "done" or "cancelled"
@@ -349,7 +386,16 @@ local function main()
       d.key, d.id = nil, nil
       online[name] = isOnline(name)
     end
-    return { type = "snapshot", db = copy, online = online, rejected = rejected }
+    local history = {}
+    for i = 1, math.min(20, #orders.history) do history[i] = orders.history[i] end
+    rollDay()
+    return {
+      type = "snapshot", db = copy, online = online, rejected = rejected,
+      orders = {
+        open = orders.open, history = history, day = orders.day,
+        dayCount = orders.dayCount, dayRevenue = orders.dayRevenue,
+      },
+    }
   end
 
   local function sendSnapshot(name)
@@ -362,8 +408,31 @@ local function main()
     end
   end
 
-  -- The one place where data changes: run an action, save, update everyone
-  local function applyAction(action, args)
+  -- Order actions (controller UI and pockets). `source` names the register.
+  local orderActions = {
+    placeOrder = function(args, source) return registerOrder(source, args) end,
+    finishOrder = function(args)
+      if args.status ~= "done" and args.status ~= "cancelled" then return false, "Bad value" end
+      if not finishOrder(args.no, args.status) then return false, "That order is no longer open" end
+      return true
+    end,
+    clearHistory = function()
+      orders.history = {}
+      saveOrders()
+      return true
+    end,
+  }
+
+  -- The one place where data changes: run an action, save, update everyone.
+  -- Returns ok, err, info (info = order number for placeOrder)
+  local function applyAction(action, args, source)
+    if type(action) == "string" and orderActions[action] and type(args) == "table" then
+      local ok, res = orderActions[action](args, source or "Register")
+      if not ok then return false, res end
+      broadcastSnapshots()
+      os.queueEvent("mc_redraw")
+      return true, nil, res
+    end
     local fn = menu.actions[action]
     if type(action) ~= "string" or not fn or type(args) ~= "table" then
       return false, "Unknown action"
@@ -381,6 +450,27 @@ local function main()
   -------------------------------------------------------------------------
   -- Network loop: only signed messages from paired displays/pockets count
   -------------------------------------------------------------------------
+  -- A hello tells us the device's program version: offer the release if
+  -- it differs (and the device didn't roll this release back)
+  local function updateHello(entry, name, dir, kind, msg)
+    devVer[name] = type(msg.ver) == "string" and msg.ver or false
+    devBad[name] = type(msg.bad) == "string" and msg.bad or nil
+    local r = release[kind]
+    if r and devVer[name] and devVer[name] ~= r.ver and devBad[name] ~= r.ver then
+      sendSigned(entry, name, dir, upd.offer(r))
+    end
+  end
+
+  local function serveChunk(entry, name, dir, kind, msg)
+    local r = release[kind]
+    if not r or msg.ver ~= r.ver then return end
+    local c = upd.chunk(r, msg.file, msg.i)
+    if c then
+      sendSigned(entry, name, dir, c)
+      devProgress[name] = { pct = upd.percent(r, msg.file, msg.i), at = os.epoch("utc") }
+    end
+  end
+
   local function handleDisplay(id, env, d)
     -- display messages are tiny; terminal orders are bigger
     if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false end
@@ -393,12 +483,16 @@ local function main()
     lastSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
       pushTo(name)
+      updateHello(d, name, "c2d", d.kind or "display", msg)
+    elseif msg.type == "update_get" then
+      serveChunk(d, name, "c2d", d.kind or "display", msg)
     elseif msg.type == "order" and menu.isTerminal(d) then
       local ok, res = placeOrder(name, d, msg)
       sendSigned(d, name, "c2d", {
         type = "order_result", req = msg.req, ok = ok,
         no = ok and res or nil, err = (not ok) and res or nil,
       })
+      if ok then broadcastSnapshots() end
     end
     if not wasOnline then broadcastSnapshots() end
     return true
@@ -414,9 +508,12 @@ local function main()
     remoteSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
       sendSnapshot(name)
+      updateHello(r, name, "c2p", "pocket", msg)
+    elseif msg.type == "update_get" then
+      serveChunk(r, name, "c2p", "pocket", msg)
     elseif msg.type == "action" then
-      local ok, err = applyAction(msg.action, msg.args)
-      sendSigned(r, name, "c2p", { type = "result", req = msg.req, ok = ok, err = err })
+      local ok, err, info = applyAction(msg.action, msg.args, "Register " .. name)
+      sendSigned(r, name, "c2p", { type = "result", req = msg.req, ok = ok, err = err, info = info })
       if not ok then sendSnapshot(name) end   -- success already broadcast one
     end
     return true
@@ -480,6 +577,25 @@ local function main()
   -- computer next to the disk sets it up. Returns a status message.
   local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua" }
 
+  -- Copy files { {from here, to name on mount}, ... }. Checks that all exist
+  -- and fit before writing anything. Returns nil or a problem.
+  local function copyFiles(mount, list, extra)
+    local needed = extra or 0
+    for _, f in ipairs(list) do
+      local src = programFile(f[1])
+      if not fs.exists(src) then return "Missing " .. f[1] .. " here - run the installer again" end
+      needed = needed + fs.getSize(src)
+      local dest = fs.combine(mount, f[2])
+      if fs.exists(dest) then needed = needed - fs.getSize(dest) end
+    end
+    if fs.getFreeSpace(mount) < needed then return "Not enough space on the disk" end
+    for _, f in ipairs(list) do
+      local dest = fs.combine(mount, f[2])
+      if fs.exists(dest) then fs.delete(dest) end
+      fs.copy(programFile(f[1]), dest)
+    end
+  end
+
   local function pairDisplay(name, kind)
     kind = kind or "display"
     if nameTaken(name, "display") then return "A pocket already uses that name" end
@@ -491,33 +607,20 @@ local function main()
     if not drv then return "Put a floppy into a disk drive attached here" end
     local mount = drv.getMountPath()
 
-    local DISK_FILES = { -- file on the controller -> name on the disk
-      { PROGRAMS[kind], PROGRAMS[kind] },
-      { "mcsecure.lua", "mcsecure.lua" },
-      { "mcdisk.lua", "startup.lua" },
-    }
-
-    -- Check everything before writing anything, so a failure keeps the old key
-    local needed = 1024   -- key file
-    for _, f in ipairs(DISK_FILES) do
-      local src = programFile(f[1])
-      if not fs.exists(src) then return "Missing " .. f[1] .. " here - run the installer again" end
-      needed = needed + fs.getSize(src)
-      local dest = fs.combine(mount, f[2])
-      if fs.exists(dest) then needed = needed - fs.getSize(dest) end
-    end
-    if fs.getFreeSpace(mount) < needed then return "Disk too full - use an empty floppy" end
-
     -- The disk installer picks the program it finds: remove the other one
     for k, prog in pairs(PROGRAMS) do
       local stale = fs.combine(mount, prog)
       if k ~= kind and fs.exists(stale) then fs.delete(stale) end
     end
-    for _, f in ipairs(DISK_FILES) do
-      local dest = fs.combine(mount, f[2])
-      if fs.exists(dest) then fs.delete(dest) end
-      fs.copy(programFile(f[1]), dest)
-    end
+    -- A failure here keeps the old key: nothing below has run yet
+    local problem = copyFiles(mount, {
+      { PROGRAMS[kind], PROGRAMS[kind] },
+      { "mcsecure.lua", "mcsecure.lua" },
+      { "mcupdate.lua", "mcupdate.lua" },
+      { "mcboot.lua", "mcboot.lua" },
+      { "mcdisk.lua", "startup.lua" },
+    }, 1024)
+    if problem then return problem end
 
     local key = sec.toHex(sec.randomBytes(32))
     local f = fs.open(fs.combine(mount, DISPLAY_KEY), "w")
@@ -536,6 +639,49 @@ local function main()
     broadcastSnapshots()
     lastReq[name], lastOrderAt[name] = nil, nil
     return "Disk ready: boot '" .. name .. "' next to it (or type disk/startup)"
+  end
+
+  local POCKET_FILES = {
+    { "mcpocket.lua", "mcpocket.lua" },
+    { "mcmenu.lua", "mcmenu.lua" },
+    { "mcsecure.lua", "mcsecure.lua" },
+    { "mcupdate.lua", "mcupdate.lua" },
+    { "mcboot.lua", "startup.lua" },
+  }
+
+  -- One-time step for devices paired before automatic updates existed:
+  -- a floppy with all device programs and the installer, but no key.
+  -- On a paired display/terminal: Ctrl+T, password, `disk/startup`.
+  local function makeUpdateDisk()
+    local drv = findDisk()
+    if not drv then return "Put a floppy into a disk drive attached here" end
+    local mount = drv.getMountPath()
+    local key = fs.combine(mount, DISPLAY_KEY)
+    if fs.exists(key) then fs.delete(key) end   -- never an unused key lying around
+    local problem = copyFiles(mount, {
+      { "mcdisplay.lua", "mcdisplay.lua" },
+      { "mcterminal.lua", "mcterminal.lua" },
+      { "mcsecure.lua", "mcsecure.lua" },
+      { "mcupdate.lua", "mcupdate.lua" },
+      { "mcboot.lua", "mcboot.lua" },
+      { "mcdisk.lua", "startup.lua" },
+    })
+    if problem then return problem end
+    pcall(drv.setDiskLabel, "McDisplay update")
+    return "Update disk ready: on a device press Ctrl+T, enter the password, type disk/startup"
+  end
+
+  -- New programs onto a paired pocket in the drive; its key stays
+  local function updatePocket()
+    local drv = findDisk()
+    if not drv then return "Put the pocket computer into the disk drive" end
+    local mount = drv.getMountPath()
+    if not fs.exists(fs.combine(mount, POCKET_KEY)) then
+      return "That is not a paired pocket - use '+ Pair pocket'"
+    end
+    local problem = copyFiles(mount, POCKET_FILES)
+    if problem then return problem end
+    return "Pocket updated. Take it out and reboot it."
   end
 
   -- Pocket: key wrapped with the pocket password, plus the programs.
@@ -568,16 +714,9 @@ local function main()
     local wrapped = sec.wrapKey(key, pw)
     pw = nil
 
-    for _, file in ipairs({ "mcpocket.lua", "mcmenu.lua", "mcsecure.lua" }) do
-      if not fs.exists(programFile(file)) then return "Missing " .. file .. " here" end
-      local dest = fs.combine(mount, file)
-      if fs.exists(dest) then fs.delete(dest) end
-      fs.copy(programFile(file), dest)
-    end
-    local f = fs.open(target, "w")
-    f.write('shell.run("mcpocket")\n')
-    f.close()
-    f = fs.open(fs.combine(mount, POCKET_KEY), "w")
+    local problem = copyFiles(mount, POCKET_FILES, 2048)
+    if problem then return problem end
+    local f = fs.open(fs.combine(mount, POCKET_KEY), "w")
     if not f then return "Could not write to the pocket" end
     f.write(textutils.serialize({ name = name, controllerId = os.getComputerID(), wrapped = wrapped }))
     f.close()
@@ -592,8 +731,9 @@ local function main()
   -- UI
   -------------------------------------------------------------------------
   local store = {
-    getDb    = function() return db end,
-    run      = applyAction,
+    getDb     = function() return db end,
+    getOrders = function() rollDay(); return orders end,
+    run       = function(action, args) return applyAction(action, args, "Register") end,
     isOnline = isOnline,
     isPaired = function(name)
       local d = db.displays[name]
@@ -678,6 +818,7 @@ local function main()
             if db.remotes[name] and not ui.confirm("'" .. name .. "' exists. New key") then return end
             ui.status = pairPocket(ui, name)
           end },
+          { "Update pocket", function() ui.status = updatePocket() end },
         },
         rows = rows,
         help = "Put the pocket into the drive to pair it",
@@ -685,88 +826,47 @@ local function main()
     end }
   end
 
-  local function money(v) return menu.money(db, v) end
-  local function clock(t) return os.date("%H:%M", math.floor((t or 0) / 1000)) end
-
-  local historyScreen = function()
-    return { build = function()
-      rollDay()
-      local rows = {
-        { text = "Today: " .. orders.dayCount .. " orders, " .. money(orders.dayRevenue),
-          fg = colors.yellow },
-      }
-      for _, o in ipairs(orders.history) do
-        local done = o.status == "done"
-        rows[#rows + 1] = {
-          cols = {
-            { t = "#" .. o.no .. " " .. clock(o.time) .. " " .. o.terminal, w = 26 },
-            { t = money(o.total), w = 10 },
-            { t = done and "done" or "CANCELLED", w = 9 },
-          },
-          fg = done and colors.white or colors.gray,
-        }
-      end
-      if #orders.history == 0 then
-        rows[#rows + 1] = { text = "No finished orders yet.", fg = colors.lightGray }
-      end
-      return {
-        title = "Order history",
-        toolbar = {
-          { "< Back", ui.popScreen },
-          { "Clear history", function()
-            if ui.confirm("Clear the order history") then
-              orders.history = {}
-              saveOrders()
-              ui.status = "History cleared (today's totals kept)"
-            end
-          end },
-        },
-        rows = rows,
-        help = "Last " .. HISTORY_SIZE .. " finished orders, newest first",
-      }
-    end }
+  -- Update status of every display, terminal and pocket
+  local function updateStatus(name, kind)
+    local r = release[kind]
+    local online = kind == "pocket" and remoteOnline(name) or (kind ~= "pocket" and isOnline(name))
+    local v, p = devVer[name], devProgress[name]
+    if not r then return "release incomplete", colors.red end
+    if v == nil then return online and "waiting for hello" or "offline", colors.gray end
+    if v == false then return "needs update disk", colors.orange end
+    if v == r.ver then return "up to date", colors.green end
+    if devBad[name] == r.ver then return "failed (rolled back)", colors.red end
+    if p and os.epoch("utc") - p.at < 15000 then return "updating " .. p.pct .. "%", colors.yellow end
+    return "out of date", colors.orange
   end
 
-  local ordersScreen = function()
+  local updatesScreen = function()
     return { build = function()
       local rows = {}
-      for _, o in ipairs(orders.open) do
-        local no = o.no
-        rows[#rows + 1] = {
-          cols = {
-            { t = "#" .. no .. " " .. clock(o.time) .. " " .. o.terminal, w = 26 },
-            { t = money(o.total), w = 10 },
-          },
-          fg = colors.yellow,
-          buttons = {
-            { "Done", function()
-              if finishOrder(no, "done") then ui.status = "Order #" .. no .. " done" end
-            end },
-            { "Cancel", function()
-              if ui.confirm("Cancel order #" .. no) and finishOrder(no, "cancelled") then
-                ui.status = "Order #" .. no .. " cancelled"
-              end
-            end },
-          },
-        }
-        for _, l in ipairs(o.items) do
-          rows[#rows + 1] = {
-            cols = { { t = "   " .. l.qty .. "x " .. l.name, w = 30 }, { t = money(l.price * l.qty), w = 10 } },
-            fg = colors.lightGray,
-          }
-        end
+      local function add(name, kind)
+        local s, c = updateStatus(name, kind)
+        rows[#rows + 1] = { cols = { { t = name, w = 20 }, { t = kind, w = 9 }, { t = s, w = 21 } }, fg = c }
       end
-      if #rows == 0 then
-        rows[1] = { text = "No open orders.", fg = colors.lightGray }
+      for _, name in ipairs(menu.sortedKeys(db.displays)) do
+        add(name, db.displays[name].kind or "display")
+      end
+      for _, name in ipairs(menu.sortedKeys(db.remotes)) do add(name, "pocket") end
+      if #rows == 0 then rows[1] = { text = "Nothing paired yet.", fg = colors.lightGray } end
+      if not okUpd then
+        table.insert(rows, 1, { text = "mcupdate.lua missing - run the installer", fg = colors.red })
       end
       return {
-        title = "Open orders (" .. #orders.open .. ")",
+        title = "Device updates",
         toolbar = {
           { "< Back", ui.popScreen },
-          { "History", function() ui.pushScreen(historyScreen()) end },
+          { "Check now", function()
+            sendHelloRequests()
+            ui.status = "Asked all displays and terminals"
+          end },
+          { "Make update disk", function() ui.status = makeUpdateDisk() end },
         },
         rows = rows,
-        help = "Oldest first. New orders appear automatically.",
+        help = "Devices update themselves from this computer",
       }
     end }
   end
@@ -790,10 +890,7 @@ local function main()
       if rejected > 0 then return rejected .. " rejected (forged/replayed) messages" end
     end,
     homeToolbar = function(u)
-      local n = #orders.open
       return {
-        { "Orders (" .. n .. ")", function() u.pushScreen(ordersScreen()) end,
-          n > 0 and colors.orange or nil },
         { "+ Pair", function() pairNew(u, "display") end },
         { "+ Terminal", function() pairNew(u, "terminal") end },
       }
@@ -810,6 +907,8 @@ local function main()
       return {
         { text = "Pocket remotes...", fg = colors.yellow,
           onClick = function() u.pushScreen(remotesScreen()) end },
+        { text = "Device updates...", fg = colors.yellow,
+          onClick = function() u.pushScreen(updatesScreen()) end },
         { text = "Change admin password", fg = colors.yellow, onClick = function()
           local old = u.prompt("Current password", "", "*")
           u.busy("Checking...")

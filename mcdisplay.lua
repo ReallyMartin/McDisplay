@@ -100,8 +100,13 @@ local function fail(msg)
   error(msg, 0)
 end
 
-local okSec, sec = pcall(dofile, fs.combine(fs.getDir(shell.getRunningProgram()), "mcsecure.lua"))
+local DIR = fs.getDir(shell.getRunningProgram())
+local okSec, sec = pcall(dofile, fs.combine(DIR, "mcsecure.lua"))
 if not okSec then fail("Security module missing or broken: " .. tostring(sec)) end
+
+-- Automatic updates (optional: without mcupdate.lua the display just works)
+local okUpd, upd = pcall(dofile, fs.combine(DIR, "mcupdate.lua"))
+if not okUpd then upd = nil end
 
 ---------------------------------------------------------------------------
 -- Monitor and modem (both may be missing; checked again when attached)
@@ -971,11 +976,28 @@ end
 -- ignored.
 ---------------------------------------------------------------------------
 local lastSeq = 0     -- highest message number accepted from the controller
+local updater         -- mcupdate client, or nil
+local confirmed = false
+
+local function sendSigned(msg)
+  if KEY and modemName then
+    rednet.send(CONTROLLER, sec.seal(KEY, NAME, "d2c", msg), PROTOCOL)
+    return true
+  end
+  return false
+end
 
 local function sendHello()
-  if KEY and modemName then
-    rednet.send(CONTROLLER, sec.seal(KEY, NAME, "d2c", { type = "hello" }), PROTOCOL)
-  end
+  sendSigned({ type = "hello", ver = updater and updater.version, bad = updater and updater.bad })
+end
+
+-- A downloaded update replaces the files and restarts the computer
+local function applyUpdate()
+  term.setBackgroundColor(colors.black)
+  term.clear()
+  term.setCursorPos(1, 1)
+  print("Installing an update from the controller...")
+  updater.apply()
 end
 
 local function printStatus()
@@ -1029,6 +1051,10 @@ end
 local function run()
   if not loadPairing() then importPairingDisk() end
   openModem()
+  if upd then
+    local ok, u = pcall(upd.client, { sec = sec, kind = "display", dir = DIR, send = sendSigned })
+    if ok then updater = u end
+  end
   if PAIR then
     setMenu(loadCache())
     if not MENU then
@@ -1051,6 +1077,9 @@ local function run()
       -- The password check swallowed our timers: start them again
       timer = os.startTimer(STEP)
       heartbeat = os.startTimer(HEARTBEAT)
+      if updater then updater.resume() end
+    elseif ev == "timer" and updater and updater.onTimer(a) then
+      -- an update chunk did not arrive: retried or given up
     elseif ev == "timer" and a == timer then
       t = t + STEP
       render(false)
@@ -1095,7 +1124,11 @@ local function run()
       local msg = sec.open(KEY, b, "c2d", lastSeq)
       if msg then
         lastSeq = msg.seq
-        if msg.type == "state" then
+        -- A signed message got through: this version works (keep it)
+        if updater and not confirmed then updater.confirm(); confirmed = true end
+        if updater and updater.handle(msg) then
+          if updater.state == "ready" then applyUpdate() end
+        elseif msg.type == "state" then
           -- Keep the admin password hash current (for Ctrl+T)
           local admin = msg.admin
           if type(admin) == "table" and (not PAIR.admin or PAIR.admin.hash ~= admin.hash) then

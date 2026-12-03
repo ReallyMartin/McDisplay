@@ -85,8 +85,13 @@ local function fail(msg)
   error(msg, 0)
 end
 
-local okSec, sec = pcall(dofile, fs.combine(fs.getDir(shell.getRunningProgram()), "mcsecure.lua"))
+local DIR = fs.getDir(shell.getRunningProgram())
+local okSec, sec = pcall(dofile, fs.combine(DIR, "mcsecure.lua"))
 if not okSec then fail("Security module missing or broken: " .. tostring(sec)) end
+
+-- Automatic updates (optional: without mcupdate.lua the terminal just works)
+local okUpd, upd = pcall(dofile, fs.combine(DIR, "mcupdate.lua"))
+if not okUpd then upd = nil end
 
 ---------------------------------------------------------------------------
 -- Monitor and modem
@@ -551,7 +556,27 @@ local function sendSigned(msg)
   return false
 end
 
-local function sendHello() sendSigned({ type = "hello" }) end
+local updater         -- mcupdate client, or nil
+local confirmed = false
+
+local function sendHello()
+  sendSigned({ type = "hello", ver = updater and updater.version, bad = updater and updater.bad })
+end
+
+-- Install a downloaded update, but never in the middle of an order
+local function maybeApplyUpdate()
+  if updater and updater.state == "ready" and screen == "welcome" and not pending then
+    if mon then
+      mon.setBackgroundColor(C_BOARD)
+      mon.clear()
+    end
+    term.setBackgroundColor(colors.black)
+    term.clear()
+    term.setCursorPos(1, 1)
+    print("Installing an update from the controller...")
+    updater.apply()
+  end
+end
 
 local function showMessage(textLine, back)
   msgText, msgBack, screen = textLine, back, "message"
@@ -653,6 +678,10 @@ end
 local function run()
   if not loadPairing() then importPairingDisk() end
   openModem()
+  if upd then
+    local ok, u = pcall(upd.client, { sec = sec, kind = "terminal", dir = DIR, send = sendSigned })
+    if ok then updater = u end
+  end
   if PAIR then
     loadCache()
     if not MENU then M = infoMenu("Starting...", "Waiting for the controller") end
@@ -676,7 +705,10 @@ local function run()
       heartbeat, tick = os.startTimer(HEARTBEAT), os.startTimer(5)
       if pending then replyTimer = os.startTimer(REPLY_SECONDS) end
       if screen == "done" then doneTimer = os.startTimer(1) end
+      if updater then updater.resume() end
       redraw = true
+    elseif ev == "timer" and updater and updater.onTimer(a) then
+      -- an update chunk did not arrive: retried or given up
     elseif ev == "monitor_touch" and a == SIDE then
       if screen ~= "sending" then
         lastTouch = os.epoch("utc")
@@ -715,7 +747,11 @@ local function run()
       local msg = sec.open(KEY, b, "c2d", lastSeq)
       if msg then
         lastSeq = msg.seq
-        if msg.type == "state" then
+        -- A signed message got through: this version works (keep it)
+        if updater and not confirmed then updater.confirm(); confirmed = true end
+        if updater and updater.handle(msg) then
+          -- update offer/chunk: installed below once the screen is idle
+        elseif msg.type == "state" then
           local admin = msg.admin
           if type(admin) == "table" and (not PAIR.admin or PAIR.admin.hash ~= admin.hash) then
             PAIR.admin = admin
@@ -770,6 +806,7 @@ local function run()
       redraw = true
     end
     if redraw then draw() end
+    maybeApplyUpdate()
   end
 end
 

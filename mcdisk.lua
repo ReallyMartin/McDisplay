@@ -1,36 +1,51 @@
 -- mcdisk.lua
--- Written onto pairing disks as `startup.lua` by mccontrol.lua.
+-- Written onto pairing and update disks as `startup.lua` by mccontrol.lua.
 --
--- Put the disk into a disk drive next to a NEW display or order terminal
--- computer and turn the computer on (or type `disk/startup`): it installs the
--- program found on the disk (mcterminal.lua for a terminal, otherwise
--- mcdisplay.lua) and starts it. The program then takes the pairing key from
--- the disk (erasing it there) and switches off booting from disks, so this
--- never runs again on that computer.
+-- Pairing disk (one program + a key): put it into a disk drive next to a
+-- NEW display or order terminal computer and turn the computer on (or type
+-- `disk/startup`). It installs the program and starts it; the program takes
+-- the key from the disk (erasing it there) and switches off booting from
+-- disks.
 --
--- On a computer that is already paired it only updates the program files
--- (run `disk/startup` by hand after stopping the program with the password).
+-- Update disk (all programs, no key; Setup -> Device updates -> Make update
+-- disk): on a computer that is already paired, stop the program with Ctrl+T
+-- and the admin password, then type `disk/startup`. It updates the program
+-- that is installed (terminal or display) and keeps the pairing. Needed once
+-- for devices from before automatic updates.
 
 local diskDir = fs.getDir(shell.getRunningProgram())
+local paired = fs.exists("mcdisplay.key")
 
-local PROGRAM, KIND = "mcdisplay", "Display"
-if fs.exists(fs.combine(diskDir, "mcterminal.lua")) then
-  PROGRAM, KIND = "mcterminal", "Terminal"
-end
-local FILES = { PROGRAM .. ".lua", "mcsecure.lua" }
+local function onDisk(name) return fs.exists(fs.combine(diskDir, name)) end
 
 term.setBackgroundColor(colors.black)
 term.setTextColor(colors.white)
 term.clear()
 term.setCursorPos(1, 1)
-print("McDisplay - " .. KIND:lower() .. " setup from disk")
+
+-- Which program: an already-paired computer keeps what it is
+local PROGRAM
+if paired then
+  PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or "mcdisplay"
+elseif onDisk("mcdisplay.key") then
+  PROGRAM = onDisk("mcterminal.lua") and "mcterminal" or "mcdisplay"
+else
+  printError("This disk has no pairing key. For a new device, make a")
+  printError("pairing disk on the controller ('+ Pair' / '+ Terminal').")
+  return
+end
+local KIND = PROGRAM == "mcterminal" and "Terminal" or "Display"
+
+print("McDisplay - " .. KIND:lower() .. (paired and " update" or " setup") .. " from disk")
 print()
 
--- Copy the program files from the disk
+local FILES = { PROGRAM .. ".lua", "mcsecure.lua" }
+for _, optional in ipairs({ "mcupdate.lua", "mcboot.lua" }) do
+  if onDisk(optional) then FILES[#FILES + 1] = optional end
+end
 for _, name in ipairs(FILES) do
-  local src = fs.combine(diskDir, name)
-  if not fs.exists(src) then
-    printError("Missing " .. name .. " on the disk. Pair again on the controller.")
+  if not onDisk(name) then
+    printError("Missing " .. name .. " on the disk. Make a new disk on the controller.")
     return
   end
 end
@@ -39,11 +54,20 @@ for _, name in ipairs(FILES) do
   fs.copy(fs.combine(diskDir, name), name)
   print("Installed " .. name)
 end
+-- A fresh start: no half-finished automatic update
+for _, name in ipairs({ "mcupdate.pending", "mcupdate.bad" }) do
+  if fs.exists(name) then fs.delete(name) end
+end
 
--- Start the program on every boot
-local f = fs.open("startup.lua", "w")
-f.write('shell.run("' .. PROGRAM .. '")\n')
-f.close()
+-- Start the program on every boot (mcboot.lua also rolls back bad updates)
+if fs.exists("mcboot.lua") then
+  if fs.exists("startup.lua") then fs.delete("startup.lua") end
+  fs.move("mcboot.lua", "startup.lua")
+else
+  local f = fs.open("startup.lua", "w")
+  f.write('shell.run("' .. PROGRAM .. '")\n')
+  f.close()
+end
 print("Wrote startup.lua")
 
 -- A labelled computer keeps its files when it is broken and picked up
@@ -52,16 +76,12 @@ if not os.getComputerLabel() then
   print("Label: " .. os.getComputerLabel())
 end
 
-if fs.exists("mcdisplay.key") then
-  print()
-  print("This computer is already paired: only the program")
-  print("was updated. The key on the disk was NOT used.")
-  print("To pair it again, delete mcdisplay.key first.")
-  print()
-  print("Starting in 5 seconds...")
-  sleep(5)
+print()
+if paired then
+  print("Updated. The pairing was kept; take the disk out.")
+  print("Starting in 3 seconds...")
+  sleep(3)
 else
-  print()
   print("Starting. It takes the key from the disk;")
   print("remove the disk afterwards.")
   sleep(2)

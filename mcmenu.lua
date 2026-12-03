@@ -12,6 +12,10 @@
 --   store.run(action, a)   -> ok, err   apply an action (locally or remotely)
 --   store.isOnline(name)   display seen recently
 --   store.isPaired(name)   display has a key
+--   store.getOrders()      optional: { open, history, dayCount, dayRevenue }
+--                          (order actions placeOrder/finishOrder/clearHistory
+--                          go through store.run; placeOrder's third result
+--                          is the order number)
 
 local M = {}
 
@@ -552,6 +556,9 @@ function M.newUI(store, opts)
   -------------------------------------------------------------------------
   local displaysScreen, displayScreen, displayItemsScreen
   local catalogScreen, sectionScreen, itemScreen, settingsScreen
+  local ordersScreen, historyScreen, newOrderScreen
+
+  local function clock(t) return os.date("%H:%M", math.floor((t or 0) / 1000)) end
 
   local function extra(fn, ...)
     if fn then return fn(ui, ...) or {} end
@@ -587,9 +594,16 @@ function M.newUI(store, opts)
       if #rows == 0 then
         rows[1] = { text = "No displays yet. Pair one on the controller.", fg = colors.lightGray }
       end
+      local toolbar = {}
+      local orders = store.getOrders and store.getOrders()
+      if orders then
+        local n = #orders.open
+        toolbar[1] = { "Orders (" .. n .. ")", function() pushScreen(ordersScreen()) end,
+          n > 0 and colors.orange or nil }
+      end
       return {
         title = opts.title,
-        toolbar = append(extra(opts.homeToolbar), {
+        toolbar = append(append(toolbar, extra(opts.homeToolbar)), {
           { "Close all", function() act("setAllClosed", { closed = true }) end, colors.red },
           { "Open all", function() act("setAllClosed", { closed = false }) end, colors.green },
           { "Catalog", function() pushScreen(catalogScreen()) end },
@@ -835,6 +849,186 @@ function M.newUI(store, opts)
         toolbar = { { "< Back", popScreen } },
         rows = append(rows, extra(opts.settingsRows)),
         help = "Click a field to change it",
+      }
+    end }
+  end
+
+  -------------------------------------------------------------------------
+  -- Orders (shown when the store has store.getOrders)
+  -------------------------------------------------------------------------
+  ordersScreen = function()
+    return { build = function(db)
+      local o = store.getOrders and store.getOrders()
+      if not o then return nil end
+      local rows = {}
+      for _, ord in ipairs(o.open) do
+        local no = ord.no
+        rows[#rows + 1] = {
+          cols = {
+            { t = "#" .. no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal), w = 26 },
+            { t = M.money(db, ord.total), w = 10 },
+          },
+          fg = colors.yellow,
+          buttons = {
+            { "Done", function()
+              if act("finishOrder", { no = no, status = "done" }) then
+                ui.status = "Order #" .. no .. " done"
+              end
+            end },
+            { W < 40 and "X" or "Cancel", function()
+              if confirm("Cancel order #" .. no)
+                  and act("finishOrder", { no = no, status = "cancelled" }) then
+                ui.status = "Order #" .. no .. " cancelled"
+              end
+            end },
+          },
+        }
+        for _, l in ipairs(ord.items) do
+          rows[#rows + 1] = {
+            cols = {
+              { t = "  " .. l.qty .. "x " .. l.name, w = 30 },
+              { t = M.money(db, l.price * l.qty), w = 10 },
+            },
+            fg = colors.lightGray,
+          }
+        end
+      end
+      if #rows == 0 then rows[1] = { text = "No open orders.", fg = colors.lightGray } end
+      return {
+        title = "Open orders (" .. #o.open .. ")",
+        toolbar = {
+          { "< Back", popScreen },
+          { "+ New order", function() pushScreen(newOrderScreen()) end, colors.green },
+          { "History", function() pushScreen(historyScreen()) end },
+        },
+        rows = rows,
+        help = "Oldest first. New orders appear automatically.",
+      }
+    end }
+  end
+
+  historyScreen = function()
+    return { build = function(db)
+      local o = store.getOrders and store.getOrders()
+      if not o then return nil end
+      local rows = {
+        { text = "Today: " .. (o.dayCount or 0) .. " orders, " .. M.money(db, o.dayRevenue),
+          fg = colors.yellow },
+      }
+      for _, ord in ipairs(o.history) do
+        local done = ord.status == "done"
+        rows[#rows + 1] = {
+          cols = {
+            { t = "#" .. ord.no .. " " .. clock(ord.time) .. " " .. tostring(ord.terminal), w = 26 },
+            { t = M.money(db, ord.total), w = 10 },
+            { t = done and "done" or "CANCELLED", w = 9 },
+          },
+          fg = done and colors.white or colors.gray,
+        }
+      end
+      if #o.history == 0 then
+        rows[#rows + 1] = { text = "No finished orders yet.", fg = colors.lightGray }
+      end
+      return {
+        title = "Order history",
+        toolbar = {
+          { "< Back", popScreen },
+          { "Clear history", function()
+            if confirm("Clear the order history") and act("clearHistory", {}) then
+              ui.status = "History cleared (today's totals kept)"
+            end
+          end },
+        },
+        rows = rows,
+        help = "Finished orders, newest first",
+      }
+    end }
+  end
+
+  -- The register: take an order by hand from the whole catalog
+  newOrderScreen = function()
+    local qty, order = {}, {}   -- iid -> qty; iids in the order they were added
+    return { build = function(db)
+      local avail, rows = {}, {}
+      for _, s in ipairs(db.sections) do
+        local header = false
+        for _, it in ipairs(s.items) do
+          if not it.soldOut then
+            avail[it.id] = it
+            if not header then
+              rows[#rows + 1] = { text = s.title, fg = colors.yellow }
+              header = true
+            end
+            local iid = it.id
+            local add = function()
+              local q = qty[iid] or 0
+              if q == 0 then
+                if #order >= 20 then ui.status = "At most 20 different items"; return end
+                order[#order + 1] = iid
+              elseif q >= 20 then
+                ui.status = "At most 20 of one item"; return
+              end
+              qty[iid] = q + 1
+            end
+            local q = qty[iid] or 0
+            local buttons = { { "+", add } }
+            if q > 0 then
+              buttons[2] = { "-", function()
+                qty[iid] = q - 1
+                if qty[iid] <= 0 then
+                  qty[iid] = nil
+                  table.remove(order, indexOf(order, iid))
+                end
+              end }
+            end
+            rows[#rows + 1] = {
+              cols = {
+                { t = (q > 0 and (q .. "x ") or "   ") .. it.name, w = 26 },
+                { t = M.money(db, it.price), w = 9 },
+              },
+              fg = q > 0 and colors.white or colors.lightGray,
+              onClick = add,
+              buttons = buttons,
+            }
+          end
+        end
+      end
+      if #rows == 0 then rows[1] = { text = "Nothing available (all sold out?)", fg = colors.lightGray } end
+
+      -- Drop what is no longer available; total with the controller's rounding
+      local items, n, total = {}, 0, 0
+      for i = #order, 1, -1 do
+        if not avail[order[i]] then qty[order[i]] = nil; table.remove(order, i) end
+      end
+      for _, iid in ipairs(order) do
+        items[#items + 1] = { id = iid, qty = qty[iid] }
+        n = n + qty[iid]
+        total = total + avail[iid].price * qty[iid]
+      end
+      total = math.floor(total * 100 + 0.5) / 100
+
+      local toolbar = {
+        { "< Back", popScreen },
+        { "Clear", function() qty, order = {}, {} end },
+      }
+      if n > 0 then
+        toolbar[3] = { "Place " .. M.money(db, total), function()
+          busy("Placing order...")
+          local ok, err, no = store.run("placeOrder", { items = items, total = total, req = os.epoch("utc") })
+          if ok then
+            qty, order = {}, {}
+            popScreen()
+            ui.status = "Order #" .. tostring(no) .. " placed"
+          else
+            ui.status = err or "Failed"
+          end
+        end, colors.green }
+      end
+      return {
+        title = "New order" .. (n > 0 and (" - " .. n .. " items") or ""),
+        toolbar = toolbar,
+        rows = rows,
+        help = "Click an item to add it",
       }
     end }
   end

@@ -39,6 +39,9 @@ if not okMenu then return stop("mcmenu.lua missing or broken: " .. tostring(menu
 if not pocket or not term.isColor() then
   return stop("This needs an advanced pocket computer.")
 end
+-- Automatic updates (optional: without mcupdate.lua the pocket just works)
+local okUpd, upd = pcall(dofile, fs.combine(dir, "mcupdate.lua"))
+if not okUpd then upd = nil end
 
 local pair
 if fs.exists(KEY_FILE) then
@@ -82,11 +85,39 @@ local function connected()
   return snap ~= nil and os.epoch("utc") - lastSnap < STALE * 1000
 end
 
+local updater, confirmed = nil, false
+if upd then
+  local ok, u = pcall(upd.client, { sec = sec, kind = "pocket", dir = dir, send = send })
+  if ok then updater = u end
+end
+
+local function sendHello()
+  send({ type = "hello", ver = updater and updater.version, bad = updater and updater.bad })
+end
+
+local ui                 -- set further down
+local seenOrders = nil   -- open order numbers already shown (nil = none yet)
+
+-- Point out orders that arrived since the last snapshot
+local function noteNewOrders(orders)
+  if type(orders) ~= "table" or type(orders.open) ~= "table" then return end
+  local now, newest = {}, nil
+  for _, o in ipairs(orders.open) do
+    now[o.no] = true
+    if seenOrders and not seenOrders[o.no] then newest = o end
+  end
+  seenOrders = now
+  if newest and ui then
+    ui.status = "New order #" .. newest.no .. " (" .. tostring(newest.terminal) .. ")"
+  end
+end
+
 ---------------------------------------------------------------------------
 -- Store: the UI's view of the controller
 ---------------------------------------------------------------------------
 local store = {
   getDb = function() return snap and snap.db end,
+  getOrders = function() return snap and snap.orders end,
   isOnline = function(name) return snap ~= nil and snap.online[name] == true end,
   isPaired = function(name)
     local d = snap and snap.db.displays[name]
@@ -105,7 +136,7 @@ local store = {
       if ev == "mcp_result" and a == id then
         local r = results[id]
         results[id] = nil
-        return r.ok == true, r.err
+        return r.ok == true, r.err, r.info
       elseif ev == "timer" and a == timer then
         return false, "No connection - not saved"
       end
@@ -122,7 +153,7 @@ local function netLoop()
     if not modemName then
       os.queueEvent("mc_redraw")
       repeat local ev = os.pullEvent() until ev == "peripheral"
-      if openModem() then send({ type = "hello" }) end
+      if openModem() then sendHello() end
       os.queueEvent("mc_redraw")
     else
       local ev, a, env, proto = os.pullEvent()
@@ -131,19 +162,26 @@ local function netLoop()
         local msg = sec.open(KEY, env, "c2p", lastSeq)
         if msg then
           lastSeq = msg.seq
-          if msg.type == "snapshot" and type(msg.db) == "table" then
+          if updater and updater.handle(msg) then
+            if updater.state == "ready" then os.queueEvent("mc_redraw") end
+          elseif msg.type == "snapshot" and type(msg.db) == "table" then
             snap, lastSnap = msg, os.epoch("utc")
+            -- Unlocked and talking to the controller: this version works
+            if updater and not confirmed then updater.confirm(); confirmed = true end
+            noteNewOrders(msg.orders)
             os.queueEvent("mc_redraw")
           elseif msg.type == "result" and type(msg.req) == "number" then
             results[msg.req] = msg
             os.queueEvent("mcp_result", msg.req)
           end
         end
+      elseif ev == "timer" and updater and updater.onTimer(a) then
+        -- an update chunk did not arrive: retried or given up
       elseif ev == "timer" and a == helloTimer then
-        send({ type = "hello" })
+        sendHello()
         helloTimer = os.startTimer(HELLO)
       elseif ev == "mcp_unlocked" then
-        send({ type = "hello" })
+        sendHello()
       elseif ev == "peripheral_detach" and a == modemName then
         modemName = nil
       end
@@ -154,12 +192,17 @@ end
 ---------------------------------------------------------------------------
 -- UI
 ---------------------------------------------------------------------------
-local ui
 local failDelay = 2
 
 local function unlock()
+  -- A downloaded update is installed when the pocket locks
+  if updater and updater.state == "ready" then
+    ui.blankScreen("Pocket - Updating", { "Installing an update from the controller..." })
+    KEY = nil
+    updater.apply()
+  end
   -- Forget everything while locked
-  KEY, snap = nil, nil
+  KEY, snap, seenOrders = nil, nil, nil
   local note = ""
   while true do
     ui.blankScreen("Pocket - Locked", {
@@ -192,6 +235,7 @@ ui = menu.newUI(store, {
   statusBar = function()
     if not modemName then return "No ender modem" end
     if not connected() then return "No connection" end
+    if updater and updater.state == "ready" then return "Update ready - installs on [Lock]" end
     if snap.rejected and snap.rejected > 0 then return snap.rejected .. " rejected msgs" end
   end,
   settingsRows = function(u)
