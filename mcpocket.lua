@@ -274,7 +274,6 @@ ui = menu.newUI(store, {
     if not modemName then return "No ender modem" end
     if not connected() then return "No connection" end
     if updater and updater.state == "downloading" then return "Downloading update..." end
-    if snap.rejected and snap.rejected > 0 then return snap.rejected .. " rejected msgs" end
   end,
   settingsRows = function(u)
     return { { text = "Quit", fg = colors.orange, onClick = function()

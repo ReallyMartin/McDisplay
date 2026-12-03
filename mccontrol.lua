@@ -165,12 +165,57 @@ local function main()
   end
 
   -------------------------------------------------------------------------
+  -- Security log (own file, newest first, only on this computer)
+  -- level: "info", "warn" (worth a look) or "alert" (act on it).
+  -- Events with the same `key` within a minute are merged into one entry
+  -- with a count, so a flood of forged messages can't flood the log.
+  -------------------------------------------------------------------------
+  local SECLOG_FILE, SECLOG_SIZE = "mccontrol.seclog", 200
+  local secLog = readTable(SECLOG_FILE)
+  if type(secLog) ~= "table" then secLog = {} end
+  local secLogSaved, secLogDirty = 0, false
+  local secUnseen = 0          -- warnings/alerts since the log was last opened
+
+  -- Writes at most every 5 s (unless forced), so floods don't hammer the disk
+  local function flushSecLog(force)
+    if secLogDirty and (force or os.epoch("utc") - secLogSaved >= 5000) then
+      writeTable(SECLOG_FILE, secLog)
+      secLogSaved, secLogDirty = os.epoch("utc"), false
+    end
+  end
+
+  local function secEvent(level, text, key)
+    local now = os.epoch("utc")
+    if key then
+      for i = 1, math.min(#secLog, 20) do
+        local e = secLog[i]
+        if e.key == key and now - e.t < 60000 then
+          e.count, e.t = (e.count or 1) + 1, now
+          secLogDirty = true
+          flushSecLog()
+          return
+        end
+      end
+    end
+    table.insert(secLog, 1, { t = now, level = level, text = text, key = key, count = 1 })
+    while #secLog > SECLOG_SIZE do table.remove(secLog) end
+    if level ~= "info" then secUnseen = secUnseen + 1 end
+    secLogDirty = true
+    flushSecLog(level ~= "info" and key == nil)
+  end
+
+  -- Who did something: the controller itself or a pocket ("Register X")
+  local function byWhom(source)
+    if source == nil or source == "Register" then return "controller" end
+    return (tostring(source):gsub("^Register ", "pocket "))
+  end
+
+  -------------------------------------------------------------------------
   -- Network state
   -------------------------------------------------------------------------
   local modemName = nil
   local lastSeen, lastSeq = {}, {}     -- displays and terminals
   local remoteSeen, remoteSeq = {}, {} -- pockets
-  local rejected = 0
   local ui                             -- set further down
 
   -------------------------------------------------------------------------
@@ -359,6 +404,7 @@ local function main()
     if not entry.rekey then
       local newKey = sec.randomBytes(32)
       entry.rekey = { key = sec.toHex(newKey), offer = sec.rekeyOffer(sec.fromHex(entry.key), newKey) }
+      secEvent("info", "New key sent to '" .. name .. "'")
       save()
     end
     sendSigned(entry, name, dir, { type = "rekey", offer = entry.rekey.offer })
@@ -367,17 +413,19 @@ local function main()
 
   -- Open a message with the current key, or with the pending new key (which
   -- then becomes the key)
+  -- Returns the message, or nil and why it was refused
   local function openMessage(entry, env, dir, last)
-    local msg = sec.open(sec.fromHex(entry.key), env, dir, last)
-    if msg or not entry.rekey then return msg end
-    msg = sec.open(sec.fromHex(entry.rekey.key), env, dir, last)
-    if msg then
+    local msg, why = sec.open(sec.fromHex(entry.key), env, dir, last)
+    if msg or not entry.rekey then return msg, why end
+    local msg2 = sec.open(sec.fromHex(entry.rekey.key), env, dir, last)
+    if msg2 then
       entry.key, entry.rekey = entry.rekey.key, nil
       save()
+      secEvent("info", "New key active: '" .. tostring(env.name) .. "'")
       if ui then ui.status = "New key active: " .. tostring(env.name) end
       os.queueEvent("mc_redraw")
     end
-    return msg
+    return msg2, why
   end
 
   -- Displays use the admin password hash to protect Ctrl+T. It is only sent
@@ -456,7 +504,7 @@ local function main()
     for i = 1, math.min(20, #orders.history) do history[i] = orders.history[i] end
     rollDay()
     return {
-      type = "snapshot", db = copy, online = online, rejected = rejected,
+      type = "snapshot", db = copy, online = online,
       orders = {
         open = orders.open, history = history, day = orders.day,
         dayCount = orders.dayCount, dayRevenue = orders.dayRevenue,
@@ -496,18 +544,21 @@ local function main()
       end
       return false, "That order is no longer open"
     end,
-    clearHistory = function()
+    clearHistory = function(_, source)
       orders.history = {}
       saveOrders()
+      secEvent("info", "Order history cleared (by " .. byWhom(source) .. ")")
       return true
     end,
     -- Everything: open orders, history and today's totals; numbers start at 1
-    resetOrders = function()
+    resetOrders = function(_, source)
+      local open = #orders.open
       orders.open, orders.history = {}, {}
       orders.nextNo = 1
       orders.day, orders.dayCount, orders.dayRevenue = today(), 0, 0
       lastOrderAt = {}
       saveOrders()
+      secEvent("warn", "All orders reset, " .. open .. " open discarded (by " .. byWhom(source) .. ")")
       return true
     end,
   }
@@ -531,7 +582,10 @@ local function main()
     if not ok then return false, target end
     save()
     if target == "all" then pushAll() elseif target ~= "none" then pushTo(target) end
-    if action == "forget" then forgetDevice(args.name) end
+    if action == "forget" then
+      forgetDevice(args.name)
+      secEvent("warn", "Device '" .. tostring(args.name) .. "' forgotten (by " .. byWhom(source) .. ")")
+    end
     broadcastSnapshots()
     os.queueEvent("mc_redraw")
     return true
@@ -544,8 +598,12 @@ local function main()
   -- it differs (and the device didn't roll this release back)
   local function updateHello(entry, name, dir, kind, msg)
     devVer[name] = type(msg.ver) == "string" and msg.ver or false
-    devBad[name] = type(msg.bad) == "string" and msg.bad or nil
+    local bad = type(msg.bad) == "string" and msg.bad or nil
     local r = release[kind]
+    if bad and bad ~= devBad[name] and r and bad == r.ver then
+      secEvent("warn", "Update failed on '" .. name .. "' and was rolled back")
+    end
+    devBad[name] = bad
     if r and devVer[name] and devVer[name] ~= r.ver and devBad[name] ~= r.ver then
       sendSigned(entry, name, dir, upd.offer(r))
     end
@@ -563,13 +621,19 @@ local function main()
 
   local function handleDisplay(id, env, d)
     -- display messages are tiny; terminal orders are bigger
-    if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false end
-    local msg = openMessage(d, env, "d2c", lastSeq[env.name])
-    if not msg then return false end
+    if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false, false, "too large" end
+    local msg, why = openMessage(d, env, "d2c", lastSeq[env.name])
+    if not msg then return false, false, why end
     local name = env.name
     lastSeq[name] = msg.seq
     local wasOnline = isOnline(name)
-    if d.id ~= id then d.id = id; save() end
+    if d.id ~= id then
+      -- A known device on another computer: moved, replaced, or a copy of its key
+      if d.id then
+        secEvent("warn", "'" .. name .. "' now sends from computer #" .. id .. " (was #" .. d.id .. ")")
+      end
+      d.id = id; save()
+    end
     lastSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
       devAdmin[name] = type(msg.adminTag) == "string" and msg.adminTag or false
@@ -601,12 +665,17 @@ local function main()
   end
 
   local function handleRemote(id, env, r)
-    if #env.body > 4096 then return false end   -- actions are small
-    local msg = openMessage(r, env, "p2c", remoteSeq[env.name])
-    if not msg then return false end
+    if #env.body > 4096 then return false, false, "too large" end   -- actions are small
+    local msg, why = openMessage(r, env, "p2c", remoteSeq[env.name])
+    if not msg then return false, false, why end
     local name = env.name
     remoteSeq[name] = msg.seq
-    if r.id ~= id then r.id = id; save() end
+    if r.id ~= id then
+      if r.id then
+        secEvent("warn", "Pocket '" .. name .. "' now sends from computer #" .. id .. " (was #" .. r.id .. ")")
+      end
+      r.id = id; save()
+    end
     remoteSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
       sendSnapshot(name)
@@ -627,7 +696,10 @@ local function main()
     for name, d in pairs(db.displays) do sendSigned(d, name, "c2d", { type = "hello_request" }) end
   end
 
+  local secLogTimer          -- saves merged log entries now and then
+
   local function netLoop()
+    secLogTimer = os.startTimer(10)
     while true do
       if not modemName then
         if openModem() then
@@ -637,21 +709,34 @@ local function main()
           -- (only the chime timer can be lost here, which does not matter)
           repeat local ev = os.pullEvent() until ev == "peripheral"
         end
+        secLogTimer = os.startTimer(10)   -- the wait above threw it away
         os.queueEvent("mc_redraw")
       else
         local ev, a, env, proto = os.pullEvent()
         if ev == "rednet_message" and proto == PROTOCOL then
-          local ok, quiet = false, false
-          if type(env) == "table" and type(env.name) == "string" and type(env.body) == "string" then
-            local d, r = db.displays[env.name], db.remotes[env.name]
+          local ok, quiet, why = false, false, "malformed"
+          local claimed = type(env) == "table" and type(env.name) == "string" and env.name or nil
+          if claimed and type(env.body) == "string" then
+            local d, r = db.displays[claimed], db.remotes[claimed]
             if d and d.key then
-              ok, quiet = handleDisplay(a, env, d)
+              ok, quiet, why = handleDisplay(a, env, d)
             elseif r and r.key then
-              ok, quiet = handleRemote(a, env, r)
+              ok, quiet, why = handleRemote(a, env, r)
+            else
+              why = "unknown or unpaired device"
             end
           end
-          if not ok then rejected = rejected + 1 end
+          if not ok then
+            -- Merged per sender, name and reason (see secEvent)
+            local who = claimed and ("'" .. dev.fit(claimed, 20) .. "'") or "?"
+            secEvent("warn", "Rejected message from computer #" .. tostring(a) .. " as " .. who
+              .. ": " .. tostring(why or "refused"),
+              "rej|" .. tostring(a) .. "|" .. tostring(claimed) .. "|" .. tostring(why))
+          end
           if not quiet then os.queueEvent("mc_redraw") end
+        elseif ev == "timer" and a == secLogTimer then
+          flushSecLog()
+          secLogTimer = os.startTimer(10)
         elseif ev == "timer" and a == chimeTimer then
           chimeTimer = nil
           chimeSecond()
@@ -744,6 +829,7 @@ local function main()
     forgetDevice(name)
     save()
     broadcastSnapshots()
+    secEvent("warn", "Pairing disk made for " .. kind .. " '" .. name .. "'" .. (existing and " (old key stopped)" or ""))
     return "Disk ready: boot '" .. name .. "' next to it (or type disk/startup)"
   end
 
@@ -836,6 +922,7 @@ local function main()
     db.remotes[name] = { key = sec.toHex(key) }
     forgetDevice(name)
     save()
+    secEvent("warn", "Pocket '" .. name .. "' paired")
     return "Pocket '" .. name .. "' paired. Take it out and reboot it."
   end
 
@@ -888,15 +975,17 @@ local function main()
         "",
         not modemName and "WARNING: no ender modem attached." or "",
         #orders.open > 0 and (#orders.open .. " open order(s) waiting.") or "",
-        rejected > 0 and (rejected .. " rejected network messages since start.") or "",
+        secUnseen > 0 and (secUnseen .. " new security warning(s) - see Security log.") or "",
         note,
       })
       local pw = ui.prompt("Password", "", "*")
       ui.busy("Checking...")
       if sec.checkPassword(db.admin, pw) then
         failDelay = 2
+        secEvent("info", "Controller unlocked")
         return
       end
+      secEvent("warn", "Wrong admin password at the controller", "badpw")
       note = "Wrong password. Wait " .. failDelay .. " s."
       ui.busy(note)
       sleep(failDelay)
@@ -1024,6 +1113,7 @@ local function main()
             db.remotes[name] = nil
             forgetDevice(name)
             save()
+            secEvent("warn", "Pocket '" .. name .. "' revoked")
             ui.status = "Revoked: its messages are now rejected"
           end
         end, colors.red }
@@ -1098,6 +1188,41 @@ local function main()
     end }
   end
 
+  -- Security log: newest first; opening it marks the warnings as seen
+  local LEVEL_COLOR = { info = colors.lightGray, warn = colors.orange, alert = colors.red }
+  local securityScreen = function()
+    return { build = function()
+      secUnseen = 0
+      local rows = {}
+      for _, e in ipairs(secLog) do
+        local text = tostring(e.text) .. ((e.count or 1) > 1 and (" (x" .. e.count .. ")") or "")
+        rows[#rows + 1] = {
+          cols = { { t = os.date("%d.%m %H:%M", math.floor((e.t or 0) / 1000)), w = 12 },
+                   { t = text, rest = true } },
+          fg = LEVEL_COLOR[e.level] or colors.white,
+          onClick = function() ui.status = dev.fit(text, 200) end,
+        }
+      end
+      if #rows == 0 then rows[1] = { text = "Nothing logged yet.", fg = colors.lightGray } end
+      return {
+        title = "Security log (" .. #secLog .. ")",
+        toolbar = {
+          { "< Back", ui.popScreen },
+          { "Clear log", function()
+            if ui.confirm("Clear the security log") then
+              secLog, secUnseen = {}, 0
+              secEvent("info", "Security log cleared")
+              flushSecLog(true)
+              ui.status = "Log cleared"
+            end
+          end, colors.red },
+        },
+        rows = rows,
+        help = "Orange = warning. Click an entry to read it in full.",
+      }
+    end }
+  end
+
   ui = menu.newUI(store, {
     title = "McDisplay Control",
     sec = sec,
@@ -1105,7 +1230,7 @@ local function main()
     unlock = unlock,
     statusBar = function()
       if not modemName then return "No ender modem - displays not updated" end
-      if rejected > 0 then return rejected .. " rejected (forged/replayed) messages" end
+      if secUnseen > 0 then return secUnseen .. " new security warning(s) - see Security log" end
     end,
     homeRows = function(u)
       local n, off = 0, 0
@@ -1117,9 +1242,15 @@ local function main()
         n = n + 1
         if not remoteOnline(name) then off = off + 1 end
       end
-      return { { label = "Devices & pairing",
-        info = n .. " paired" .. (off > 0 and (", " .. off .. " offline") or ""),
-        onClick = function() u.pushScreen(devicesScreen()) end } }
+      return {
+        { label = "Devices & pairing",
+          info = n .. " paired" .. (off > 0 and (", " .. off .. " offline") or ""),
+          onClick = function() u.pushScreen(devicesScreen()) end },
+        { label = "Security log",
+          info = secUnseen > 0 and (secUnseen .. " new warning(s)") or "no new warnings",
+          fg = secUnseen > 0 and colors.orange or nil,
+          onClick = function() u.pushScreen(securityScreen()) end },
+      }
     end,
     settingsRows = function(u)
       return {
@@ -1128,6 +1259,7 @@ local function main()
           local old = u.prompt("Current password", "", "*")
           u.busy("Checking...")
           if not sec.checkPassword(db.admin, old) then
+            secEvent("warn", "Wrong current password when changing the admin password", "badpw")
             u.status = "Wrong password"
             return
           end
@@ -1135,10 +1267,15 @@ local function main()
           if not admin then u.status = "Not changed"; return end
           setAdmin(admin)
           pushAll()               -- displays get the new hash for Ctrl+T
+          secEvent("warn", "Admin password changed")
           u.status = "Password changed"
         end },
         { text = "Quit to shell", fg = colors.orange, onClick = function()
-          if u.confirm("Stop and open the shell") then u.quit = true end
+          if u.confirm("Stop and open the shell") then
+            secEvent("warn", "Controller stopped (Quit to shell)")
+            flushSecLog(true)
+            u.quit = true
+          end
         end },
       }
     end,
@@ -1156,7 +1293,9 @@ local function main()
 
   openModem()
   if modemName then sendHelloRequests() end
+  secEvent("info", "Controller started")
   parallel.waitForAny(netLoop, uiLoop)
+  flushSecLog(true)
   return "quit"
 end
 
