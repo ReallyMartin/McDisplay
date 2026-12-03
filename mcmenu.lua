@@ -402,6 +402,23 @@ function M.newUI(store, opts)
     return s
   end
 
+  -- Narrow screens (pocket computers, 26 wide) get two-line rows instead
+  -- of columns, and fewer buttons per row
+  local NARROW = W < 40
+
+  -- A label and its value: one row with columns on wide screens; on narrow
+  -- ones the value goes on its own indented line below (both clickable).
+  -- `row` holds the rest of the row (fg, onClick, buttons).
+  local function field(label, value, labelW, row, valueFg)
+    row = row or {}
+    if not NARROW then
+      row.cols = { { t = label, w = labelW }, { t = value, rest = true } }
+      return { row }
+    end
+    row.text = label
+    return { row, { text = "  " .. value, fg = valueFg or colors.lightGray, onClick = row.onClick } }
+  end
+
   local function pushScreen(screen)
     screen.scroll = 0
     stack[#stack + 1] = screen
@@ -594,13 +611,10 @@ function M.newUI(store, opts)
       for _, name in ipairs(M.sortedKeys(db.displays)) do
         local d = db.displays[name]
         local paired, on = store.isPaired(name), store.isOnline(name)
-        rows[#rows + 1] = {
-          cols = {
-            { t = name, w = 18 },
-            { t = not paired and "NOT PAIRED" or (on and "online" or "offline"), w = 11 },
-            { t = d.closed and "CLOSED" or "OPEN", w = 7 },
-            { t = M.isTerminal(d) and "terminal" or (#d.sections .. " sect."), w = 8 },
-          },
+        local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
+        local open = d.closed and "CLOSED" or "OPEN"
+        local kind = M.isTerminal(d) and "terminal" or (#d.sections .. " sect.")
+        local row = {
           fg = not paired and colors.red or not on and colors.gray
             or (d.closed and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
@@ -608,10 +622,22 @@ function M.newUI(store, opts)
             act("setClosed", { name = name, closed = not d.closed })
           end } },
         }
+        if NARROW then
+          -- name with its button, then the details below it
+          row.text = name
+          append(rows, { row, { text = "  " .. open .. ", " .. state .. ", " .. kind,
+            fg = colors.lightGray, onClick = row.onClick } })
+        else
+          row.cols = {
+            { t = name, w = 18 }, { t = state, w = 11 }, { t = open, w = 7 }, { t = kind, w = 8 },
+          }
+          rows[#rows + 1] = row
+        end
       end
       if #rows == 0 then
-        rows[1] = { text = "None yet. Pair one in Devices & pairing", fg = colors.lightGray }
-        rows[2] = { text = "on the controller.", fg = colors.lightGray }
+        rows[1] = { text = "None yet. Pair one in", fg = colors.lightGray }
+        rows[2] = { text = "Devices & pairing on the", fg = colors.lightGray }
+        rows[3] = { text = "controller.", fg = colors.lightGray }
       end
       return {
         title = "Menu boards & terminals",
@@ -629,13 +655,10 @@ function M.newUI(store, opts)
   -- Dashboard (start screen): one big entry per section
   homeScreen = function()
     return { build = function(db)
-      local rows = {}
+      local entries = {}
       local function entry(label, info, fg, open)
-        rows[#rows + 1] = {
-          cols = { { t = "> " .. label, w = 24 }, { t = info or "", rest = true } },
-          fg = fg, onClick = open,
-        }
-        rows[#rows + 1] = { text = "" }
+        entries[#entries + 1] = field("> " .. label, info or "", 24,
+          { fg = fg or colors.yellow, onClick = open })
       end
       local orders = store.getOrders and store.getOrders()
       if orders then
@@ -663,6 +686,15 @@ function M.newUI(store, opts)
       end
       entry("Setup", "texts, page time, ...", nil,
         function() pushScreen(settingsScreen()) end)
+      -- A blank line between entries, when there is room for it
+      local lines = 0
+      for _, e in ipairs(entries) do lines = lines + #e + 1 end
+      local spaced = lines <= H - 5
+      local rows = {}
+      for _, e in ipairs(entries) do
+        append(rows, e)
+        if spaced then rows[#rows + 1] = { text = "" } end
+      end
       return {
         title = opts.title,
         toolbar = {
@@ -771,7 +803,8 @@ function M.newUI(store, opts)
         rows[#rows + 1] = {
           cols = { { t = s.title, w = 26 }, { t = #s.items .. " items", w = 10 } },
           onClick = function() pushScreen(sectionScreen(s.id)) end,
-          buttons = {
+          -- narrow: moving/deleting is in the section's own toolbar
+          buttons = not NARROW and {
             { "\30", function() act("moveSection", { sid = s.id, delta = -1 }) end },
             { "\31", function() act("moveSection", { sid = s.id, delta = 1 }) end },
             { "Del", function()
@@ -779,9 +812,10 @@ function M.newUI(store, opts)
                 act("deleteSection", { sid = s.id })
               end
             end },
-          },
+          } or nil,
         }
       end
+      if #rows == 0 then rows[1] = { text = "No sections yet.", fg = colors.lightGray } end
       return {
         title = "Catalog",
         toolbar = {
@@ -811,27 +845,41 @@ function M.newUI(store, opts)
           },
           fg = it.soldOut and colors.lightGray or colors.white,
           onClick = function() pushScreen(itemScreen(sid, it.id)) end,
-          buttons = {
+          -- narrow: moving is in the item's own toolbar
+          buttons = not NARROW and {
             { "\30", function() act("moveItem", { sid = sid, iid = it.id, delta = -1 }) end },
             { "\31", function() act("moveItem", { sid = sid, iid = it.id, delta = 1 }) end },
-          },
+          } or nil,
         }
+      end
+      if #rows == 0 then rows[1] = { text = "No items yet.", fg = colors.lightGray } end
+      local toolbar = {
+        { "< Back", popScreen },
+        { "+ Item", function()
+          local name = prompt("Item name", "")
+          if name == "" then return end
+          local price = promptNumber("Price", nil, 0)
+          if price then act("addItem", { sid = sid, name = name, price = price }) end
+        end },
+        { "Rename", function()
+          local title = prompt("Section title", s.title)
+          if title ~= "" then act("renameSection", { sid = sid, title = title }) end
+        end },
+      }
+      if NARROW then
+        append(toolbar, {
+          { "\30", function() act("moveSection", { sid = sid, delta = -1 }) end },
+          { "\31", function() act("moveSection", { sid = sid, delta = 1 }) end },
+          { "Delete", function()
+            if confirm("Delete '" .. s.title .. "' + items") and act("deleteSection", { sid = sid }) then
+              popScreen()
+            end
+          end, colors.red },
+        })
       end
       return {
         title = s.title,
-        toolbar = {
-          { "< Back", popScreen },
-          { "+ Item", function()
-            local name = prompt("Item name", "")
-            if name == "" then return end
-            local price = promptNumber("Price", nil, 0)
-            if price then act("addItem", { sid = sid, name = name, price = price }) end
-          end },
-          { "Rename", function()
-            local title = prompt("Section title", s.title)
-            if title ~= "" then act("renameSection", { sid = sid, title = title }) end
-          end },
-        },
+        toolbar = toolbar,
         rows = rows,
         help = "Click an item to edit it",
       }
@@ -846,32 +894,38 @@ function M.newUI(store, opts)
       local function set(field, value)
         act("setItem", { sid = sid, iid = iid, field = field, value = value })
       end
+      local toolbar = { { "< Back", popScreen } }
+      if NARROW then
+        append(toolbar, {
+          { "\30", function() act("moveItem", { sid = sid, iid = iid, delta = -1 }) end },
+          { "\31", function() act("moveItem", { sid = sid, iid = iid, delta = 1 }) end },
+        })
+      end
+      toolbar[#toolbar + 1] = { "Delete", function()
+        if confirm("Delete '" .. it.name .. "'") and act("deleteItem", { sid = sid, iid = iid }) then
+          popScreen()
+        end
+      end, colors.red }
+      local rows = {}
+      append(rows, field("Name:", it.name, 10, { onClick = function()
+        local v = prompt("Name", it.name)
+        if v ~= "" then set("name", v) end
+      end }, colors.yellow))
+      append(rows, field("Price:", M.money(db, it.price), 10, { onClick = function()
+        local v = promptNumber("Price", string.format("%.2f", it.price), 0)
+        if v then set("price", v) end
+      end }, colors.yellow))
+      append(rows, field("Tag:", it.tag or "(none)", 10, { onClick = function()
+        set("tag", prompt("Tag (empty=none)", it.tag or ""))
+      end }, colors.yellow))
+      append(rows, field("Sold out:", it.soldOut and "YES" or "no", 10, {
+        fg = it.soldOut and colors.orange or colors.white,
+        onClick = function() set("soldOut", not it.soldOut) end,
+      }, it.soldOut and colors.orange or colors.yellow))
       return {
         title = it.name,
-        toolbar = {
-          { "< Back", popScreen },
-          { "Delete", function()
-            if confirm("Delete '" .. it.name .. "'") and act("deleteItem", { sid = sid, iid = iid }) then
-              popScreen()
-            end
-          end, colors.red },
-        },
-        rows = {
-          { text = "Name:     " .. it.name, onClick = function()
-            local v = prompt("Name", it.name)
-            if v ~= "" then set("name", v) end
-          end },
-          { text = "Price:    " .. M.money(db, it.price), onClick = function()
-            local v = promptNumber("Price", string.format("%.2f", it.price), 0)
-            if v then set("price", v) end
-          end },
-          { text = "Tag:      " .. (it.tag or "(none)"), onClick = function()
-            set("tag", prompt("Tag (empty=none)", it.tag or ""))
-          end },
-          { text = "Sold out: " .. (it.soldOut and "YES" or "no"),
-            fg = it.soldOut and colors.orange or colors.white,
-            onClick = function() set("soldOut", not it.soldOut) end },
-        },
+        toolbar = toolbar,
+        rows = rows,
         help = "Click a field to change it",
       }
     end }
@@ -880,32 +934,29 @@ function M.newUI(store, opts)
   settingsScreen = function()
     return { build = function(db)
       local g = db.global
+      local rows = {}
+      local function shown(v) return (v and v ~= "") and v or "(empty)" end
       local function textField(label, key, required)
-        return { cols = { { t = label .. ":", w = 14 }, { t = g[key] or "", rest = true } },
-          onClick = function()
-            local v = prompt(label, g[key] or "")
-            if v ~= "" or not required then act("setGlobal", { key = key, value = v }) end
-          end }
+        append(rows, field(label .. ":", shown(g[key]), 14, { onClick = function()
+          local v = prompt(label, g[key] or "")
+          if v ~= "" or not required then act("setGlobal", { key = key, value = v }) end
+        end }, colors.yellow))
       end
       local function subtitleField(n)
-        return { cols = { { t = "Subtitle " .. n .. ":", w = 14 }, { t = g.subtitle[n] or "", rest = true } },
-          onClick = function()
-            act("setSubtitle", { n = n, text = prompt("Subtitle " .. n, g.subtitle[n] or "") })
-          end }
+        append(rows, field("Subtitle " .. n .. ":", shown(g.subtitle[n]), 14, { onClick = function()
+          act("setSubtitle", { n = n, text = prompt("Subtitle " .. n, g.subtitle[n] or "") })
+        end }, colors.yellow))
       end
-      local rows = {
-        textField("Title", "title", true),
-        subtitleField(1), subtitleField(2), subtitleField(3),
-        textField("Footer", "footer"),
-        textField("Currency", "currency", true),
-        { cols = { { t = "Page time:", w = 14 }, { t = g.rotateSeconds .. " s", rest = true } },
-          onClick = function()
-            local v = promptNumber("Seconds per page", g.rotateSeconds, 1)
-            if v then act("setGlobal", { key = "rotateSeconds", value = v }) end
-          end },
-        textField("Closed text", "closedText"),
-        textField("Closed sub", "closedSubtext"),
-      }
+      textField("Title", "title", true)
+      subtitleField(1); subtitleField(2); subtitleField(3)
+      textField("Footer", "footer")
+      textField("Currency", "currency", true)
+      append(rows, field("Page time:", g.rotateSeconds .. " s", 14, { onClick = function()
+        local v = promptNumber("Seconds per page", g.rotateSeconds, 1)
+        if v then act("setGlobal", { key = "rotateSeconds", value = v }) end
+      end }, colors.yellow))
+      textField("Closed text", "closedText")
+      textField("Closed sub", "closedSubtext")
       return {
         title = "Setup",
         toolbar = { { "< Back", popScreen } },
