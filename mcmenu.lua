@@ -14,7 +14,8 @@
 --   store.isOnline(name)   display seen recently
 --   store.isPaired(name)   display has a key
 --   store.getOrders()      optional: { open, history, dayCount, dayRevenue }
---                          (order actions placeOrder/finishOrder/clearHistory
+--                          (order actions placeOrder/finishOrder/clearHistory/
+--                          resetOrders/setOrderStatus
 --                          go through store.run)
 
 local M = {}
@@ -1125,6 +1126,12 @@ function M.newUI(store, opts)
               ui.status = "History cleared"
             end
           end },
+          { "Reset all", function()
+            if confirm("Discard ALL orders (open too) and start again at #1")
+                and act("resetOrders", {}) then
+              ui.status = "All orders discarded - next order is #1"
+            end
+          end, colors.red },
         },
         rows = rows,
         help = "Finished orders, newest first",

@@ -454,6 +454,15 @@ local function main()
       saveOrders()
       return true
     end,
+    -- Everything: open orders, history and today's totals; numbers start at 1
+    resetOrders = function()
+      orders.open, orders.history = {}, {}
+      orders.nextNo = 1
+      orders.day, orders.dayCount, orders.dayRevenue = today(), 0, 0
+      lastOrderAt = {}
+      saveOrders()
+      return true
+    end,
   }
 
   -- The one place where data changes: run an action, save, update everyone.
