@@ -360,8 +360,10 @@ local function main()
     lastOrderAt[name] = nil
   end
 
-  -- What an order status board shows: numbers and their status, no contents
-  local function boardState()
+  -- What an order status board shows: numbers and their status, no contents.
+  -- A closed board shows only the logo (and gets no numbers).
+  local function boardState(d)
+    if d.closed then return { title = db.global.title, closed = true, orders = {} } end
     local list = {}
     for _, o in ipairs(orders.open) do
       list[#list + 1] = { no = o.no, status = o.status }
@@ -373,7 +375,7 @@ local function main()
     local d = db.displays[name]
     if not d then return end
     local msg = { type = "state" }
-    if menu.isStatusBoard(d) then msg.board = boardState() else msg.menu = menu.resolve(db, d) end
+    if menu.isStatusBoard(d) then msg.board = boardState(d) else msg.menu = menu.resolve(db, d) end
     local tag = dev.adminTag(sec, db.admin)
     if devAdmin[name] ~= nil and devAdmin[name] ~= tag then
       msg.admin = db.admin

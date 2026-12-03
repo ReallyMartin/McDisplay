@@ -148,7 +148,8 @@ local function setBoard(b)
       list[#list + 1] = { no = o.no, status = s }
     end
   end
-  BOARD = { title = tostring(b.title or ""), note = b.note and tostring(b.note) or nil, orders = list }
+  BOARD = { title = tostring(b.title or ""), note = b.note and tostring(b.note) or nil,
+    closed = b.closed == true, orders = list }
   lastNews = os.epoch("utc")
   local ready = {}
   for _, o in ipairs(list) do
@@ -419,6 +420,17 @@ local function draw()
     flush()
     return
   end
+
+  -- Closed: only the logo, centered, as large as fits (about 60% high)
+  if BOARD and BOARD.closed then
+    local h = math.floor(PH * 0.6)
+    h = math.min(h, math.floor((PW - 8) / LOGO_ASPECT))
+    local w = math.floor(h * LOGO_ASPECT + 0.5)
+    drawLogo(math.floor((PW - w) / 2) + 1, math.floor((PH - h) / 2) + 1, h, C_GOLD)
+    flush()
+    return
+  end
+
   local top = drawHeader()
 
   if not BOARD then
@@ -616,7 +628,10 @@ local function run()
           dev.writeTable(KEY_FILE, PAIR)
         end
         local ready = setBoard(msg.board)
-        if ready then
+        if ready and BOARD.closed then
+          readyBefore = nil       -- reopening must not chime for old orders
+          redraw = true
+        elseif ready then
           if readyBefore then
             for no in pairs(ready) do
               if not readyBefore[no] then chime(); break end

@@ -622,17 +622,16 @@ function M.newUI(store, opts)
         local d = db.displays[name]
         local paired, on = store.isPaired(name), store.isOnline(name)
         local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
-        local board = M.isStatusBoard(d)    -- shows orders: no open/closed
-        local open = board and "orders" or (d.closed and "CLOSED" or "OPEN")
-        local kind = M.isTerminal(d) and "terminal" or board and "status"
+        local open = d.closed and "CLOSED" or "OPEN"
+        local kind = M.isTerminal(d) and "terminal" or M.isStatusBoard(d) and "status"
           or (#d.sections .. " sect.")
         local row = {
           fg = not paired and colors.red or not on and colors.gray
-            or ((d.closed and not board) and colors.orange or colors.white),
+            or (d.closed and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
-          buttons = not board and { { d.closed and "Open" or "Close", function()
+          buttons = { { d.closed and "Open" or "Close", function()
             act("setClosed", { name = name, closed = not d.closed })
-          end } } or nil,
+          end } },
         }
         if NARROW then
           -- name with its button, then the details below it
@@ -688,7 +687,7 @@ function M.newUI(store, opts)
         elseif M.isStatusBoard(d) then status = status + 1
         else boards = boards + 1 end
         if not store.isPaired(name) or not store.isOnline(name) then problems = problems + 1 end
-        if d.closed and not M.isStatusBoard(d) then closed = closed + 1 end
+        if d.closed then closed = closed + 1 end
       end
       local info = boards .. " boards, " .. terms .. " terminals"
       if status > 0 then info = info .. ", " .. status .. " status" end
@@ -738,6 +737,9 @@ function M.newUI(store, opts)
           title = name .. " (" .. state .. ")",
           toolbar = {
             { "< Back", popScreen },
+            { d.closed and "CLOSED" or "OPEN", function()
+              act("setClosed", { name = name, closed = not d.closed })
+            end, d.closed and colors.red or colors.green },
             { "Orders", function() pushScreen(ordersScreen()) end },
             { "Forget", function()
               if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
@@ -751,6 +753,9 @@ function M.newUI(store, opts)
             { text = "Shows the open orders as", fg = colors.lightGray },
             { text = "RECEIVED, PREPARING, READY.", fg = colors.lightGray },
             { text = "Change the status in Orders.", fg = colors.lightGray },
+            { text = "" },
+            { text = d.closed and "CLOSED: shows only the logo." or "OPEN: shows the orders.",
+              fg = d.closed and colors.orange or colors.lightGray },
           },
           help = "Status board",
         }
