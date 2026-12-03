@@ -9,7 +9,7 @@
 -- Order terminals (mcterminal.lua) are displays of kind "terminal": they get
 -- their menu the same way and send signed orders back. Orders are checked
 -- against what that terminal offers, priced here, numbered, kept in
--- `mccontrol.orders` and listed under "Orders" (optional speaker chime).
+-- `mccontrol.orders` and listed under "Orders" (a bell on every attached speaker).
 -- Pockets see the orders too, and the controller and pockets can take
 -- orders by hand ("+ New order", the register).
 --
@@ -291,19 +291,32 @@ local function main()
     end
   end
 
-  -- Speaker chime for new orders: the second note comes from a timer (the
-  -- network loop must never sleep, or it would miss messages)
+  -- New order sound: the village bell (a loud "ding" with a long ring, like
+  -- a service bell) at full volume on EVERY speaker - next to the computer
+  -- or anywhere on a wired modem network. One speaker reaches ~48 blocks
+  -- (volume 3 is the most Minecraft allows); more speakers cover more.
+  -- If a speaker can't play it, two note-block bells instead; the second
+  -- note comes from a timer (the network loop must never sleep).
+  local ORDER_SOUND = "minecraft:block.bell.use"
   local chimeTimer
+  local function speakers() return { peripheral.find("speaker") } end
+  local secondNote = {}   -- speakers that got the fallback's first note
   local function chime()
-    local sp = peripheral.find("speaker")
-    if sp then
-      pcall(sp.playNote, "bell", 3, 16)
-      chimeTimer = os.startTimer(0.25)
+    local list = speakers()
+    secondNote = {}
+    for _, sp in ipairs(list) do
+      local ok, played = pcall(sp.playSound, ORDER_SOUND, 3, 1)
+      if not (ok and played) then
+        pcall(sp.playNote, "bell", 3, 16)
+        secondNote[#secondNote + 1] = sp
+      end
     end
+    if #secondNote > 0 then chimeTimer = os.startTimer(0.25) end
+    return #list
   end
   local function chimeSecond()
-    local sp = peripheral.find("speaker")
-    if sp then pcall(sp.playNote, "bell", 3, 20) end
+    for _, sp in ipairs(secondNote) do pcall(sp.playNote, "bell", 3, 20) end
+    secondNote = {}
   end
 
   local lastOrderAt = {}  -- per source (terminal or register)
@@ -1614,6 +1627,14 @@ local function main()
           setAdmin(admin)
           secEvent("warn", "Admin password changed")
           u.status = "Password changed"
+        end },
+        { text = (function()
+            local n = #speakers()
+            return "Test order sound (" .. (n == 0 and "no speaker" or (n .. " speaker" .. (n > 1 and "s" or ""))) .. ")"
+          end)(), fg = colors.yellow, onClick = function()
+          local n = chime()
+          u.status = n == 0 and "No speaker attached (side or wired modem)"
+            or ("Rang on " .. n .. " speaker" .. (n > 1 and "s" or "") .. " - each reaches ~48 blocks")
         end },
         { text = "Update from GitHub", fg = colors.yellow, onClick = function()
           if u.confirm("Download the latest version and restart") then
