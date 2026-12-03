@@ -56,13 +56,11 @@ end
 -- kind: "display" (menu board, the default), "terminal" (order kiosk),
 -- "status" (order status board) or "kitchen" (kitchen display); the last two
 -- show orders, not the menu
+-- New boards and terminals follow the shared product selection (db.shared);
+-- their own sections/hidden are only used once they get `own = true`
 function M.newDisplay(db, kind)
   kind = kind or "display"
-  local secs = {}
-  if kind == "display" or kind == "terminal" then
-    for _, s in ipairs(db.sections) do secs[#secs + 1] = s.id end
-  end
-  return { closed = false, sections = secs, hidden = {}, kind = kind }
+  return { closed = false, sections = {}, hidden = {}, kind = kind }
 end
 
 function M.isTerminal(d) return d ~= nil and d.kind == "terminal" end
@@ -111,6 +109,45 @@ function M.seed()
   return db
 end
 
+-- What a board or terminal shows: its own selection (d.own), or the shared
+-- one that all others follow. Both are { sections = {sid...}, hidden = {iid=true} }.
+function M.layoutOf(db, d)
+  if d.own then return d end
+  return db.shared or { sections = {}, hidden = {} }
+end
+
+-- One-time switch to the shared selection (databases from before it):
+-- taken from the first menu board, else the first terminal, else every
+-- section; every device then follows it. Returns true when it changed db.
+function M.migrate(db)
+  if type(db.shared) == "table" and type(db.shared.sections) == "table"
+      and type(db.shared.hidden) == "table" then
+    return false
+  end
+  local from
+  for _, kind in ipairs({ "display", "terminal" }) do
+    for _, name in ipairs(M.sortedKeys(db.displays)) do
+      local d = db.displays[name]
+      if not from and (d.kind or "display") == kind and type(d.sections) == "table" then from = d end
+    end
+  end
+  local shared = { sections = {}, hidden = {} }
+  if from then
+    for _, sid in ipairs(from.sections) do
+      if M.findSection(db, sid) then shared.sections[#shared.sections + 1] = sid end
+    end
+    for iid, v in pairs(type(from.hidden) == "table" and from.hidden or {}) do shared.hidden[iid] = v end
+  else
+    for _, s in ipairs(db.sections) do shared.sections[#shared.sections + 1] = s.id end
+  end
+  db.shared = shared
+  for _, d in pairs(db.displays) do
+    d.own = nil
+    d.sections, d.hidden = d.sections or {}, d.hidden or {}
+  end
+  return true
+end
+
 -- The ready-to-draw menu for one display
 function M.resolve(db, d)
   local g = db.global
@@ -121,12 +158,13 @@ function M.resolve(db, d)
     closedText = g.closedText, closedSubtext = g.closedSubtext,
     sections = {},
   }
-  for _, sid in ipairs(d.sections) do
+  local L = M.layoutOf(db, d)
+  for _, sid in ipairs(L.sections) do
     local s = M.findSection(db, sid)
     if s then
       local items = {}
       for _, it in ipairs(s.items) do
-        if not it.soldOut and not d.hidden[it.id] then
+        if not it.soldOut and not L.hidden[it.id] then
           items[#items + 1] = { id = it.id, name = it.name, price = it.price, tag = it.tag }
         end
       end
@@ -201,6 +239,7 @@ M.ACTION_PERM = {
   deleteSection = "catalog", addItem = "catalog", setItem = "catalog",
   moveItem = "catalog", deleteItem = "catalog",
   showSection = "catalog", moveDisplaySection = "catalog", setHidden = "catalog",
+  setOwnLayout = "catalog",
   setGlobal = "setup", setSubtitle = "setup", setFooter = "setup", forget = "setup",
   resetOrders = "setup",
 }
@@ -242,9 +281,39 @@ function A.forget(db, a)
   return true, "none"
 end
 
-function A.showSection(db, a)
+-- Which product selection an action changes: the shared one ({shared=true},
+-- every board/terminal following it updates) or a device's own
+local function layoutTarget(db, a)
+  if a.shared == true then
+    if type(db.shared) ~= "table" then return nil, "No shared selection" end
+    return db.shared, "all"
+  end
+  local d, err = getDisplay(db, a.name)
+  if not d then return nil, err end
+  if not M.showsMenu(d) then return nil, "It shows orders, not products" end
+  if not d.own then return nil, "It uses the shared selection" end
+  return d, a.name
+end
+
+-- A board or terminal: own selection (a copy of the shared one to start
+-- from) or back to the shared one
+function A.setOwnLayout(db, a)
   local d, err = getDisplay(db, a.name)
   if not d then return false, err end
+  if not M.showsMenu(d) or type(a.own) ~= "boolean" then return false, "Bad value" end
+  if a.own and not d.own then
+    local L = M.layoutOf(db, d)
+    d.sections, d.hidden = {}, {}
+    for i, sid in ipairs(L.sections) do d.sections[i] = sid end
+    for iid, v in pairs(L.hidden) do d.hidden[iid] = v end
+  end
+  d.own = a.own or nil
+  return true, a.name
+end
+
+function A.showSection(db, a)
+  local d, t = layoutTarget(db, a)
+  if not d then return false, t end
   if not M.findSection(db, a.sid) then return false, "Section no longer exists" end
   local i = indexOf(d.sections, a.sid)
   if a.show == true and not i then
@@ -252,21 +321,21 @@ function A.showSection(db, a)
   elseif a.show == false and i then
     table.remove(d.sections, i)
   end
-  return true, a.name
+  return true, t
 end
 
 function A.moveDisplaySection(db, a)
-  local d, err = getDisplay(db, a.name)
-  if not d then return false, err end
+  local d, t = layoutTarget(db, a)
+  if not d then return false, t end
   local i = indexOf(d.sections, a.sid)
   if not i or not isDelta(a.delta) then return false, "Section is not shown" end
   swap(d.sections, i, a.delta)
-  return true, a.name
+  return true, t
 end
 
 function A.setHidden(db, a)
-  local d, err = getDisplay(db, a.name)
-  if not d then return false, err end
+  local d, t = layoutTarget(db, a)
+  if not d then return false, t end
   if type(a.iid) ~= "string" or type(a.hidden) ~= "boolean" then return false, "Bad value" end
   local exists = false
   for _, s in ipairs(db.sections) do
@@ -275,7 +344,7 @@ function A.setHidden(db, a)
   -- Unhiding a removed item is fine; hiding needs a real one (no endless list)
   if a.hidden and not exists then return false, "Item no longer exists" end
   d.hidden[a.iid] = a.hidden or nil
-  return true, a.name
+  return true, t
 end
 
 function A.addSection(db, a)
@@ -283,8 +352,10 @@ function A.addSection(db, a)
   if #db.sections >= M.MAX_SECTIONS then return false, "At most " .. M.MAX_SECTIONS .. " sections" end
   local s = { id = M.newId(db, "s"), title = a.title, items = {} }
   db.sections[#db.sections + 1] = s
+  -- New sections show everywhere: on the shared selection and own ones
+  if db.shared then db.shared.sections[#db.shared.sections + 1] = s.id end
   for _, d in pairs(db.displays) do
-    if M.showsMenu(d) then d.sections[#d.sections + 1] = s.id end
+    if M.showsMenu(d) and d.own then d.sections[#d.sections + 1] = s.id end
   end
   return true, "all"
 end
@@ -309,7 +380,9 @@ function A.deleteSection(db, a)
   local s, i = M.findSection(db, a.sid)
   if not s then return false, "Section no longer exists" end
   table.remove(db.sections, i)
-  for _, d in pairs(db.displays) do
+  local layouts = { db.shared }   -- the shared selection and every device's own
+  for _, d in pairs(db.displays) do layouts[#layouts + 1] = d end
+  for _, d in ipairs(layouts) do
     local k = indexOf(d.sections, s.id)
     if k then table.remove(d.sections, k) end
     for _, it in ipairs(s.items) do d.hidden[it.id] = nil end
@@ -362,6 +435,7 @@ function A.deleteItem(db, a)
   if not it then return false, "Item no longer exists" end
   table.remove(s.items, i)
   for _, d in pairs(db.displays) do d.hidden[a.iid] = nil end
+  if db.shared then db.shared.hidden[a.iid] = nil end
   return true, "all"
 end
 
@@ -675,6 +749,58 @@ function M.newUI(store, opts)
   -- Screens
   -------------------------------------------------------------------------
   local homeScreen, displaysScreen, displayScreen, displayItemsScreen
+  local sharedScreen
+
+  -- Product selections: name = a board/terminal with its own selection,
+  -- nil = the shared one every other board and terminal follows
+  local function layoutArgs(name, extra)
+    local t = name and { name = name } or { shared = true }
+    for k, v in pairs(extra) do t[k] = v end
+    return t
+  end
+
+  local function countShown(s, L)
+    local n = 0
+    for _, it in ipairs(s.items) do
+      if not it.soldOut and not L.hidden[it.id] then n = n + 1 end
+    end
+    return n
+  end
+
+  -- Rows to edit a selection: shown sections in order ([x], move, Items),
+  -- then the catalog sections it leaves out ([ ])
+  local function layoutRows(db, name)
+    local L = name and db.displays[name] or db.shared
+    local rows = {}
+    if not L then return rows end
+    for _, sid in ipairs(L.sections) do
+      local s = M.findSection(db, sid)
+      if s then
+        rows[#rows + 1] = {
+          cols = { { t = "[x] " .. s.title, w = 24 },
+                   { t = countShown(s, L) .. "/" .. #s.items .. " items", w = 12 } },
+          onClick = function() act("showSection", layoutArgs(name, { sid = sid, show = false })) end,
+          buttons = W < 40 and {
+            { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
+          } or {
+            { "\30", function() act("moveDisplaySection", layoutArgs(name, { sid = sid, delta = -1 })) end },
+            { "\31", function() act("moveDisplaySection", layoutArgs(name, { sid = sid, delta = 1 })) end },
+            { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
+          },
+        }
+      end
+    end
+    for _, s in ipairs(db.sections) do
+      if not indexOf(L.sections, s.id) then
+        rows[#rows + 1] = {
+          text = "[ ] " .. s.title, fg = colors.lightGray,
+          onClick = function() act("showSection", layoutArgs(name, { sid = s.id, show = true })) end,
+          buttons = { { "Items", function() pushScreen(displayItemsScreen(name, s.id)) end } },
+        }
+      end
+    end
+    return rows
+  end
   local catalogScreen, sectionScreen, itemScreen, settingsScreen
   local ordersScreen, historyScreen, newOrderScreen
 
@@ -693,13 +819,36 @@ function M.newUI(store, opts)
   displaysScreen = function()
     return { build = function(db)
       local rows = {}
+      -- The shared product selection first: one place for every board and terminal
+      if db.shared then
+        local using, total = 0, 0
+        for _, d in pairs(db.displays) do
+          if M.showsMenu(d) then
+            total = total + 1
+            if not d.own then using = using + 1 end
+          end
+        end
+        local info = "used by " .. using .. " of " .. total
+        local open = function() pushScreen(sharedScreen()) end
+        if NARROW then
+          rows[#rows + 1] = { text = "> Shown products", fg = colors.yellow, onClick = open }
+          rows[#rows + 1] = { text = "  shared, " .. info, fg = colors.lightGray, onClick = open }
+        else
+          rows[#rows + 1] = { cols = { { t = "> Shown products (shared)", w = 28 }, { t = info, rest = true } },
+            fg = colors.yellow, onClick = open }
+        end
+        rows[#rows + 1] = { text = "" }
+      end
+      local devices = 0
       for _, name in ipairs(M.sortedKeys(db.displays)) do
         local d = db.displays[name]
+        devices = devices + 1
         local paired, on = store.isPaired(name), store.isOnline(name)
         local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
         local open = d.closed and "CLOSED" or "OPEN"
-        local kind = M.isTerminal(d) and "terminal" or M.isStatusBoard(d) and "status"
-          or M.isKitchen(d) and "kitchen" or (#d.sections .. " sect.")
+        local kind = M.isStatusBoard(d) and "status" or M.isKitchen(d) and "kitchen"
+          or M.isTerminal(d) and (d.own and "own term" or "terminal")
+          or (d.own and "own board" or "board")
         local row = {
           fg = not paired and colors.red or not on and colors.gray
             or (d.closed and colors.orange or colors.white),
@@ -715,15 +864,15 @@ function M.newUI(store, opts)
             fg = colors.lightGray, onClick = row.onClick } })
         else
           row.cols = {
-            { t = name, w = 18 }, { t = state, w = 11 }, { t = open, w = 7 }, { t = kind, w = 8 },
+            { t = name, w = 16 }, { t = state, w = 11 }, { t = open, w = 7 }, { t = kind, w = 10 },
           }
           rows[#rows + 1] = row
         end
       end
-      if #rows == 0 then
-        rows[1] = { text = "None yet. Pair one in", fg = colors.lightGray }
-        rows[2] = { text = "Devices & pairing on the", fg = colors.lightGray }
-        rows[3] = { text = "controller.", fg = colors.lightGray }
+      if devices == 0 then
+        rows[#rows + 1] = { text = "None yet. Pair one in", fg = colors.lightGray }
+        rows[#rows + 1] = { text = "Devices & pairing on the", fg = colors.lightGray }
+        rows[#rows + 1] = { text = "controller.", fg = colors.lightGray }
       end
       return {
         title = "Menu boards & terminals",
@@ -876,36 +1025,38 @@ function M.newUI(store, opts)
         }
       end
       local rows = {}
-      -- Shown sections, in display order
-      for _, sid in ipairs(d.sections) do
-        local s = M.findSection(db, sid)
-        if s then
-          local shown = 0
-          for _, it in ipairs(s.items) do
-            if not it.soldOut and not d.hidden[it.id] then shown = shown + 1 end
+      local L = M.layoutOf(db, d)
+      if d.own then
+        rows[#rows + 1] = { text = "Own selection (only this one):", fg = colors.yellow }
+        append(rows, layoutRows(db, name))
+        rows[#rows + 1] = { text = "" }
+        rows[#rows + 1] = { text = "> Use the shared selection", fg = colors.yellow, onClick = function()
+          if not need("catalog") then return end
+          if confirm("Use the shared selection (own one is dropped)") then
+            act("setOwnLayout", { name = name, own = false })
           end
-          rows[#rows + 1] = {
-            cols = { { t = "[x] " .. s.title, w = 24 }, { t = shown .. "/" .. #s.items .. " items", w = 12 } },
-            onClick = function() act("showSection", { name = name, sid = sid, show = false }) end,
-            buttons = W < 40 and {
-              { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
-            } or {
-              { "\30", function() act("moveDisplaySection", { name = name, sid = sid, delta = -1 }) end },
-              { "\31", function() act("moveDisplaySection", { name = name, sid = sid, delta = 1 }) end },
-              { "Items", function() pushScreen(displayItemsScreen(name, sid)) end },
-            },
-          }
+        end }
+      else
+        rows[#rows + 1] = { text = "Shows the shared selection:", fg = colors.yellow }
+        local n = 0
+        for _, sid in ipairs(L.sections) do
+          local s = M.findSection(db, sid)
+          if s then
+            n = n + 1
+            rows[#rows + 1] = { text = "  " .. s.title .. "  " .. countShown(s, L) .. "/" .. #s.items,
+              fg = colors.lightGray }
+          end
         end
-      end
-      -- Catalog sections this display does not show
-      for _, s in ipairs(db.sections) do
-        if not indexOf(d.sections, s.id) then
-          rows[#rows + 1] = {
-            text = "[ ] " .. s.title, fg = colors.lightGray,
-            onClick = function() act("showSection", { name = name, sid = s.id, show = true }) end,
-            buttons = { { "Items", function() pushScreen(displayItemsScreen(name, s.id)) end } },
-          }
-        end
+        if n == 0 then rows[#rows + 1] = { text = "  (nothing)", fg = colors.lightGray } end
+        rows[#rows + 1] = { text = "" }
+        rows[#rows + 1] = { text = "> Edit the shared selection", fg = colors.yellow,
+          onClick = function() pushScreen(sharedScreen()) end }
+        rows[#rows + 1] = { text = "> Give it its own selection", fg = colors.yellow, onClick = function()
+          if not need("catalog") then return end
+          if confirm("Own selection for '" .. name .. "' (starts as a copy)") then
+            act("setOwnLayout", { name = name, own = true })
+          end
+        end }
       end
       local state = not store.isPaired(name) and "not paired"
         or store.isOnline(name) and "online" or "offline"
@@ -929,18 +1080,48 @@ function M.newUI(store, opts)
           end },
         }),
         rows = rows,
-        help = "Click a section to show/hide it.",
+        help = d.own and "Click a section to show/hide it here." or "Follows the shared selection",
       }
     end }
   end
 
+  -- The shared selection: what every board and terminal shows unless it
+  -- has its own
+  sharedScreen = function()
+    return { build = function(db)
+      if type(db.shared) ~= "table" then return nil end
+      local using, total = 0, 0
+      for _, d in pairs(db.displays) do
+        if M.showsMenu(d) then
+          total = total + 1
+          if not d.own then using = using + 1 end
+        end
+      end
+      local rows = {
+        { text = "Used by " .. using .. " of " .. total .. " boards & terminals.", fg = colors.yellow },
+      }
+      append(rows, layoutRows(db, nil))
+      return {
+        title = "Shown products (shared)",
+        toolbar = { { "< Back", popScreen } },
+        rows = rows,
+        help = "Click a section to show/hide it everywhere",
+      }
+    end }
+  end
+
+  -- Items of one section in a selection: name = a board/terminal with its
+  -- own selection, nil = the shared one
   displayItemsScreen = function(name, sid)
     return { build = function(db)
-      local d, s = db.displays[name], M.findSection(db, sid)
-      if not d or not s then return nil end
+      local d = name and db.displays[name]
+      if name and not d then return nil end
+      local L = d and M.layoutOf(db, d) or db.shared
+      local s = M.findSection(db, sid)
+      if not L or not s then return nil end
       local rows = {}
       for _, it in ipairs(s.items) do
-        local hidden = d.hidden[it.id] == true
+        local hidden = L.hidden[it.id] == true
         rows[#rows + 1] = {
           cols = {
             { t = (hidden and "[ ] " or "[x] ") .. it.name, w = 26 },
@@ -949,15 +1130,15 @@ function M.newUI(store, opts)
           },
           fg = (hidden or it.soldOut) and colors.lightGray or colors.white,
           onClick = function()
-            act("setHidden", { name = name, iid = it.id, hidden = not hidden })
+            act("setHidden", layoutArgs(name, { iid = it.id, hidden = not hidden }))
           end,
         }
       end
       return {
-        title = name .. " / " .. s.title,
+        title = (name or "Shared") .. " / " .. s.title,
         toolbar = { { "< Back", popScreen } },
         rows = rows,
-        help = "Click an item to show/hide it here",
+        help = name and "Click an item to show/hide it here" or "Click an item to show/hide it everywhere",
       }
     end }
   end

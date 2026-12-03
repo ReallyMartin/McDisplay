@@ -169,6 +169,9 @@ local function main()
     writeTable(AUTH_FILE, admin)
     save()
   end
+  -- One shared product selection for boards and terminals (older databases
+  -- had one per device): created once, every device follows it
+  if menu.migrate(db) then save() end
 
   -------------------------------------------------------------------------
   -- Security log (own file, newest first, only on this computer)
