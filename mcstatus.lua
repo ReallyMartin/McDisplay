@@ -358,43 +358,55 @@ local function drawFooter(notes, fg)
   centerText(row, msg, fg)
 end
 
--- One column: a title bar, then the order numbers as large as they fit
--- (pixel font at scale 4 down to 1). When even scale 1 is full, the last
--- spot shows "+N".
-local function drawColumn(col, w, top, bottom, title, barColor, list, fg)
+-- Order numbers: pixel font at scale 2 or 1, the same scale in every
+-- column. A column too full even at 1 switches to normal text; when that is
+-- full too, the last spot shows "+N" (how many more). Slots are sized for
+-- 3 digits, so numbers never move around as they change.
+local MAX_SCALE = 2
+local TEXT_MODE = 0
+
+-- Numbers per row and rows of numbers that fit in `w` cells x `rows` rows
+local function capacity(w, rows, k)
+  if k == TEXT_MODE then return math.floor((w + 1) / 4), rows end
+  local numW, gapX, gapY = textWidth("000", k), 2 * k + 2, 3 * k
+  return math.floor((w * 2 + gapX) / (numW + gapX)),
+         math.floor((rows * 3 + gapY) / (FONT_H * k + gapY))
+end
+
+local function fits(list, w, rows, k)
+  local perRow, nRows = capacity(w, rows, k)
+  return #list <= perRow * nRows
+end
+
+-- One column: a title bar, then the numbers at scale k (or TEXT_MODE)
+local function drawColumn(col, w, top, bottom, title, barColor, list, fg, k)
   local x, xw = cellX(col), w * 2
-  -- Title bar: 3 rows, title in the pixel font
+  -- Title bar: 3 rows, title in the pixel font when it fits
   fillPx(x, cellY(top), xw, 9, barColor)
-  local tk = (textWidth(title, 1) <= xw - 4) and 1 or nil
-  if tk then
+  if textWidth(title, 1) <= xw - 4 then
     drawText(title, x + math.floor((xw - textWidth(title, 1)) / 2), cellY(top) + 2, C_TEXT, 1)
   else
     text(col + math.floor((w - math.min(#title, w)) / 2), top + 1, fit(title, w), C_TEXT, barColor)
   end
 
-  local y0 = cellY(top + 4)
-  local ph = cellY(bottom) + 2 - y0 + 1     -- sub-pixels available
-  if #list == 0 then return end
-
-  local widest = 0
-  for _, o in ipairs(list) do widest = math.max(widest, #tostring(o.no)) end
-  for k = 4, 1, -1 do
-    local numW = textWidth(string.rep("0", widest), k)
-    local gapX, gapY = 2 * k + 2, 3 * k
-    local perRow = math.floor((xw + gapX) / (numW + gapX))
-    local nRows = math.floor((ph + gapY) / (FONT_H * k + gapY))
-    local cap = perRow * nRows
-    if perRow >= 1 and nRows >= 1 and (#list <= cap or k == 1) then
+  local first = top + 4
+  local rows = bottom - first + 1
+  if #list == 0 or rows < 1 then return end
+  local perRow, nRows = capacity(w, rows, k)
+  if perRow < 1 or nRows < 1 then return end
+  local cap = perRow * nRows
+  for i, o in ipairs(list) do
+    if i > cap then break end
+    local r, c = math.floor((i - 1) / perRow), (i - 1) % perRow
+    local s, color = tostring(o.no), fg
+    if i == cap and #list > cap then s, color = "+" .. (#list - cap + 1), C_MUTED end
+    if k == TEXT_MODE then
+      local slot = math.floor(w / perRow)
+      text(col + c * slot + math.floor((slot - #s) / 2), first + r, s, color, C_BOARD)
+    else
       local slot = math.floor(xw / perRow)
-      for i, o in ipairs(list) do
-        local r, c = math.floor((i - 1) / perRow), (i - 1) % perRow
-        local s, color = tostring(o.no), fg
-        if i == cap and #list > cap then s, color = "+" .. (#list - cap + 1), C_MUTED end
-        drawText(s, x + c * slot + math.floor((slot - textWidth(s, k)) / 2),
-          y0 + r * (FONT_H * k + gapY), color, k)
-        if i == cap then break end
-      end
-      return
+      drawText(s, x + c * slot + math.floor((slot - textWidth(s, k)) / 2),
+        cellY(first) + r * (FONT_H * k + 3 * k), color, k)
     end
   end
 end
@@ -447,9 +459,26 @@ local function draw()
   local c1 = MARGIN + 1
   local c2 = c1 + w1 + GAP
   local c3 = c2 + w1 + GAP
-  drawColumn(c1, w1, top, bottom, "RECEIVED", C_LINE, received, C_TEXT)
-  drawColumn(c2, w1, top, bottom, "PREPARING", C_LINE, preparing, C_TEXT)
-  drawColumn(c3, w3, top, bottom, "READY", C_GO, ready, C_GOLD)
+  local cols = {
+    { c1, w1, "RECEIVED", C_LINE, received, C_TEXT },
+    { c2, w1, "PREPARING", C_LINE, preparing, C_TEXT },
+    { c3, w3, "READY", C_GO, ready, C_GOLD },
+  }
+  -- One scale for all columns: the largest at which every column fits
+  local rows = bottom - (top + 4) + 1
+  local k = 1
+  for s = MAX_SCALE, 1, -1 do
+    local all = true
+    for _, c in ipairs(cols) do
+      if not fits(c[5], c[2], rows, s) then all = false; break end
+    end
+    if all then k = s; break end
+  end
+  for _, c in ipairs(cols) do
+    -- Too many for the pixel font even at 1: normal text for this column
+    local ck = fits(c[5], c[2], rows, k) and k or TEXT_MODE
+    drawColumn(c[1], c[2], top, bottom, c[3], c[4], c[5], c[6], ck)
+  end
   flush()
 end
 
