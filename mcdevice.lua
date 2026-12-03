@@ -122,6 +122,25 @@ function M.validPairing(sec, d)
     and type(d.controllerId) == "number"
 end
 
+-- A "rekey" message from the controller (signed with the current key):
+-- save the new key, switch to it and confirm with a message signed with it.
+-- The controller keeps accepting the old key until that confirmation (or
+-- any other message with the new key) arrives. Returns true when switched.
+function M.acceptRekey(sec, link, pair, file, msg)
+  if not sec.rekeyAccept or not link or not link.key or type(pair) ~= "table" then return false end
+  local key = sec.rekeyAccept(link.key, msg.offer)
+  if not key then return false end
+  local old = pair.key
+  pair.key = sec.toHex(key)
+  if not M.writeTable(file, pair) then
+    pair.key = old           -- disk full: keep the old key (it still works)
+    return false
+  end
+  link.key = key
+  link.send({ type = "rekey_ok" })
+  return true
+end
+
 function M.loadPairing(sec, file)
   local d = M.readTable(file)
   if M.validPairing(sec, d) then return d end

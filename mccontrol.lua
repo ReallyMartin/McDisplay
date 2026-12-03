@@ -349,6 +349,37 @@ local function main()
     end
   end
 
+  -------------------------------------------------------------------------
+  -- Key rotation: entry.rekey = { key = new key (hex), offer } while the
+  -- device has not used the new key yet. The old key keeps working until
+  -- the first message signed with the new one arrives.
+  -------------------------------------------------------------------------
+  local function rotateKey(entry, name, dir)
+    if not entry or not entry.key then return false end
+    if not entry.rekey then
+      local newKey = sec.randomBytes(32)
+      entry.rekey = { key = sec.toHex(newKey), offer = sec.rekeyOffer(sec.fromHex(entry.key), newKey) }
+      save()
+    end
+    sendSigned(entry, name, dir, { type = "rekey", offer = entry.rekey.offer })
+    return true
+  end
+
+  -- Open a message with the current key, or with the pending new key (which
+  -- then becomes the key)
+  local function openMessage(entry, env, dir, last)
+    local msg = sec.open(sec.fromHex(entry.key), env, dir, last)
+    if msg or not entry.rekey then return msg end
+    msg = sec.open(sec.fromHex(entry.rekey.key), env, dir, last)
+    if msg then
+      entry.key, entry.rekey = entry.rekey.key, nil
+      save()
+      if ui then ui.status = "New key active: " .. tostring(env.name) end
+      os.queueEvent("mc_redraw")
+    end
+    return msg
+  end
+
   -- Displays use the admin password hash to protect Ctrl+T. It is only sent
   -- when a device reported (in its hello) a different hash than ours, so it
   -- is not on the air with every update.
@@ -418,7 +449,7 @@ local function main()
     local online = {}
     for name, d in pairs(copy.displays) do
       d.paired = d.key ~= nil
-      d.key, d.id = nil, nil
+      d.key, d.id, d.rekey = nil, nil, nil
       online[name] = isOnline(name)
     end
     local history = {}
@@ -533,7 +564,7 @@ local function main()
   local function handleDisplay(id, env, d)
     -- display messages are tiny; terminal orders are bigger
     if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false end
-    local msg = sec.open(sec.fromHex(d.key), env, "d2c", lastSeq[env.name])
+    local msg = openMessage(d, env, "d2c", lastSeq[env.name])
     if not msg then return false end
     local name = env.name
     lastSeq[name] = msg.seq
@@ -544,6 +575,7 @@ local function main()
       devAdmin[name] = type(msg.adminTag) == "string" and msg.adminTag or false
       pushTo(name)
       updateHello(d, name, "c2d", d.kind or "display", msg)
+      if d.rekey then rotateKey(d, name, "c2d") end   -- resend a pending new key
     elseif msg.type == "update_get" then
       serveChunk(d, name, "c2d", d.kind or "display", msg)
       return true, true   -- no redraw for every chunk
@@ -570,7 +602,7 @@ local function main()
 
   local function handleRemote(id, env, r)
     if #env.body > 4096 then return false end   -- actions are small
-    local msg = sec.open(sec.fromHex(r.key), env, "p2c", remoteSeq[env.name])
+    local msg = openMessage(r, env, "p2c", remoteSeq[env.name])
     if not msg then return false end
     local name = env.name
     remoteSeq[name] = msg.seq
@@ -579,6 +611,7 @@ local function main()
     if msg.type == "hello" then
       sendSnapshot(name)
       updateHello(r, name, "c2p", "pocket", msg)
+      if r.rekey then rotateKey(r, name, "c2p") end
     elseif msg.type == "update_get" then
       serveChunk(r, name, "c2p", "pocket", msg)
       return true, true
@@ -706,7 +739,7 @@ local function main()
     pcall(drv.setDiskLabel, "Pairing: " .. name)
 
     local d = existing or menu.newDisplay(db, kind)
-    d.key, d.id = key, nil     -- the old key (if any) stops working now
+    d.key, d.id, d.rekey = key, nil, nil   -- the old key (if any) stops working now
     db.displays[name] = d
     forgetDevice(name)
     save()
@@ -955,35 +988,46 @@ local function main()
       if not okUpd then
         rows[1] = { text = "mcupdate.lua missing - run the installer", fg = colors.red }
       end
-      local function add(name, kind, online, button)
+      local function add(name, kind, entry, online, button, dir)
         local s, c = updateStatus(name, kind)
+        if entry.rekey then
+          -- a rotation waiting for the device (it gets it on its next hello)
+          s, c = online and "new key: sending" or "new key: when online", colors.yellow
+        end
         rows[#rows + 1] = {
           cols = {
             { t = name, w = 16 },
             { t = KIND_LABEL[kind] or kind, w = 11 },
             { t = s, rest = true },
           },
-          fg = online and c or colors.gray,
-          buttons = { button },
+          fg = (online or entry.rekey) and c or colors.gray,
+          buttons = entry.key and {
+            { "New key", function()
+              rotateKey(entry, name, dir)
+              ui.status = "New key for '" .. name .. "' sent"
+            end },
+            button,
+          } or { button },
         }
       end
       for _, name in ipairs(menu.sortedKeys(db.displays)) do
-        local kind = db.displays[name].kind or "display"
-        add(name, kind, isOnline(name), { "New disk", function()
+        local d = db.displays[name]
+        local kind = d.kind or "display"
+        add(name, kind, d, isOnline(name), { "New disk", function()
           if ui.confirm("New pairing disk for '" .. name .. "' (old key stops working)") then
             ui.status = pairDisplay(name, kind)
           end
-        end })
+        end }, "c2d")
       end
       for _, name in ipairs(menu.sortedKeys(db.remotes)) do
-        add(name, "pocket", remoteOnline(name), { "Revoke", function()
+        add(name, "pocket", db.remotes[name], remoteOnline(name), { "Revoke", function()
           if ui.confirm("Revoke pocket '" .. name .. "'") then
             db.remotes[name] = nil
             forgetDevice(name)
             save()
             ui.status = "Revoked: its messages are now rejected"
           end
-        end })
+        end }, "c2p")
       end
       if #rows == 0 then
         rows[1] = { text = "Nothing paired yet. Use '+ Pair device'.", fg = colors.lightGray }
@@ -999,9 +1043,20 @@ local function main()
           end },
           { "Update disk", function() ui.status = makeUpdateDisk() end },
           { "Update pocket", function() ui.status = updatePocket() end },
+          { "New keys (all)", function()
+            if not ui.confirm("Give every device a new key") then return end
+            local n = 0
+            for name, d in pairs(db.displays) do
+              if rotateKey(d, name, "c2d") then n = n + 1 end
+            end
+            for name, r in pairs(db.remotes) do
+              if rotateKey(r, name, "c2p") then n = n + 1 end
+            end
+            ui.status = n .. " new keys sent - offline devices get theirs when back"
+          end, colors.orange },
         },
         rows = rows,
-        help = "Grey = offline. Devices update themselves from here.",
+        help = "Grey = offline. New key: rotates its key over the air.",
       }
     end }
   end

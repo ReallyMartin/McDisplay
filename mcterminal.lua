@@ -819,6 +819,9 @@ local function run()
       elseif msg.type == "order_result" then
         onOrderResult(msg)
         redraw = true
+      elseif msg.type == "rekey" then
+        -- New key from the controller (key rotation)
+        if dev.acceptRekey(sec, link, PAIR, KEY_FILE, msg) then printStatus() end
       elseif msg.type == "hello_request" then
         sendHello()
       end

@@ -640,6 +640,9 @@ local function run()
           readyBefore = ready
           redraw = true
         end
+      elseif msg.type == "rekey" then
+        -- New key from the controller (key rotation)
+        if dev.acceptRekey(sec, link, PAIR, KEY_FILE, msg) then printStatus() end
       elseif msg.type == "hello_request" then
         sendHello()
       end

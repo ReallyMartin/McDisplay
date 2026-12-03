@@ -68,6 +68,10 @@ end
 -- State
 ---------------------------------------------------------------------------
 -- Signed channel; its key is only set while unlocked
+-- The pocket password, kept only while unlocked: a rotated key must be
+-- stored encrypted with it again (see the "rekey" message)
+local unlockedPw = nil
+
 local link = dev.channel({
   sec = sec, name = pair.name, peer = pair.controllerId,
   outDir = "p2c", inDir = "c2p", protocol = PROTOCOL,
@@ -187,6 +191,20 @@ local function netLoop()
         elseif msg.type == "result" and type(msg.req) == "number" and waiting[msg.req] then
           results[msg.req] = msg
           os.queueEvent("mcp_result", msg.req)
+        elseif msg.type == "rekey" and unlockedPw and sec.rekeyAccept then
+          -- Key rotation: store the new key encrypted with the pocket
+          -- password, then switch to it and confirm
+          local key = sec.rekeyAccept(link.key, msg.offer)
+          if key then
+            local newPair = { name = pair.name, controllerId = pair.controllerId,
+              wrapped = sec.wrapKey(key, unlockedPw) }
+            if dev.writeTable(KEY_FILE, newPair) then
+              pair, link.key = newPair, key
+              send({ type = "rekey_ok" })
+              if ui then ui.status = "New key from the controller" end
+              os.queueEvent("mc_redraw")
+            end
+          end
         end
       elseif ev == "timer" and updater and updater.onTimer(a) then
         -- an update chunk did not arrive: retried or given up
@@ -222,7 +240,7 @@ local function unlock()
   -- Reaching the lock screen means this version works (see mcboot.lua)
   if updater then updater.confirm() end
   -- Forget everything while locked
-  link.key, snap, seenOrders = nil, nil, nil
+  link.key, snap, seenOrders, unlockedPw = nil, nil, nil, nil
   local note = ""
   while true do
     ui.blankScreen("Pocket - Locked", {
@@ -236,7 +254,7 @@ local function unlock()
     ui.busy("Checking...")
     local key = sec.unwrapKey(pair.wrapped, pw)
     if key then
-      link.key, failDelay = key, 2
+      link.key, failDelay, unlockedPw = key, 2, pw
       os.queueEvent("mcp_unlocked")
       return
     end

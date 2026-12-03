@@ -257,6 +257,34 @@ function M.unwrapKey(w, password)
 end
 
 ---------------------------------------------------------------------------
+-- Key rotation over the air
+--
+-- The new key travels XORed with HMAC(current key, "mcrekey|" .. nonce),
+-- a pad only holders of the current key can compute; a fresh random nonce
+-- per offer keeps every pad different. `check` proves the result is right.
+-- (Someone who already has the current key and listens at that moment
+-- learns the new one too: for a stolen key, pair again by disk.)
+---------------------------------------------------------------------------
+function M.rekeyOffer(oldKey, newKey)
+  local nonce = M.randomBytes(16)
+  return {
+    nonce = M.toHex(nonce),
+    data  = M.toHex(xorBytes(newKey, M.hmac(oldKey, "mcrekey|" .. nonce))),
+    check = M.toHex(M.hmac(newKey, "mcrekey-check|" .. nonce)),
+  }
+end
+
+-- The new key from an offer, or nil when it is damaged or not for this key
+function M.rekeyAccept(oldKey, o)
+  if type(o) ~= "table" then return nil end
+  local nonce, data = M.fromHex(o.nonce), M.fromHex(o.data)
+  if not nonce or #nonce ~= 16 or not data or #data ~= 32 then return nil end
+  local key = xorBytes(data, M.hmac(oldKey, "mcrekey|" .. nonce))
+  if not M.equals(M.toHex(M.hmac(key, "mcrekey-check|" .. nonce)), o.check) then return nil end
+  return key
+end
+
+---------------------------------------------------------------------------
 -- Signed messages
 --
 -- Envelope: { v = 1, name = <device name>, body = <serialized table>,
