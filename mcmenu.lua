@@ -174,18 +174,20 @@ M.actions = A
 
 -- Pocket permissions. Each action needs one; the controller enforces them,
 -- the pocket UI only hides what it may not do.
-M.PERMS = { "orders", "open", "catalog", "setup" }
+M.PERMS = { "orders", "open", "catalog", "setup", "quit" }
 M.PERM_LABEL = {
   orders  = "Orders",        -- take orders, change their status
   open    = "Open / Close",  -- open and close boards, terminals, kitchens
   catalog = "Catalog",       -- items, prices, sold out, what boards show
   setup   = "Setup",         -- texts, footers, forget devices, reset orders
+  quit    = "Quit to shell", -- leave the pocket program (still needs the password)
 }
 M.PERM_HELP = {
   orders  = "take orders, change their status",
   open    = "open and close boards",
   catalog = "items, prices, sold out, what shows",
   setup   = "texts, footers, forget, reset orders",
+  quit    = "leave the program (with password)",
 }
 M.ACTION_PERM = {
   placeOrder = "orders", finishOrder = "orders", setOrderStatus = "orders",
@@ -391,7 +393,7 @@ end
 --   unlock(ui)      blocks until unlocked (shows its own screen)
 --   statusBar()     warning text for the bottom line, or nil
 --   homeRows(ui)     extra dashboard entries: { {label, info, fg, onClick}, ... }
---   perms()          pockets: { orders, open, catalog, setup = true/false },
+--   perms()          pockets: { orders, open, catalog, setup, quit = true/false },
 --                    or nil for everything (see M.PERMS); hides what is not
 --                    allowed (the controller enforces it)
 --   settingsRows(ui) extra rows on the Setup screen

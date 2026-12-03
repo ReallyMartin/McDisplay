@@ -930,6 +930,8 @@ local function main()
     if not f then return "Could not write to the pocket" end
     f.write(textutils.serialize({ name = name, controllerId = os.getComputerID(), wrapped = wrapped }))
     f.close()
+    -- Permissions the pocket remembered from an earlier pairing no longer count
+    pcall(fs.delete, fs.combine(mount, "mcpocket.perms"))
     -- A pocket in the drive takes the disk label as its computer label
     pcall(drv.setDiskLabel, "Pocket: " .. name)
 

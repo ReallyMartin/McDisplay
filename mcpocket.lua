@@ -76,6 +76,28 @@ local link = dev.channel({
   sec = sec, name = pair.name, peer = pair.controllerId,
   outDir = "p2c", inDir = "c2p", protocol = PROTOCOL,
 })
+-- Last permissions from the controller, kept across locks and restarts so
+-- "Quit" is decided even without a connection: { perms = table or nil }
+-- (perms nil = full access); the file missing = not known yet
+local PERMS_FILE = "mcpocket.perms"
+local knownPerms = dev.readTable(PERMS_FILE)
+if type(knownPerms) ~= "table" then knownPerms = nil end
+
+local function rememberPerms(p)
+  p = type(p) == "table" and p or nil
+  local new = { perms = p }
+  if not knownPerms or textutils.serialize(knownPerms) ~= textutils.serialize(new) then
+    knownPerms = new
+    dev.writeTable(PERMS_FILE, new)
+  end
+end
+
+local function mayQuit()
+  if not knownPerms then return false, "Quit needs a connection to the controller once" end
+  if knownPerms.perms == nil or knownPerms.perms.quit == true then return true end
+  return false, "No permission: Quit to shell"
+end
+
 local snap = nil         -- last snapshot from the controller
 local lastSnap = 0       -- when it arrived
 local modemName = nil
@@ -186,6 +208,7 @@ local function netLoop()
           end
         elseif msg.type == "snapshot" and type(msg.db) == "table" then
           snap, lastSnap = msg, os.epoch("utc")
+          rememberPerms(msg.perms)
           noteNewOrders(msg.orders)
           os.queueEvent("mc_redraw")
         elseif msg.type == "result" and type(msg.req) == "number" and waiting[msg.req] then
@@ -278,7 +301,11 @@ ui = menu.newUI(store, {
     if updater and updater.state == "downloading" then return "Downloading update..." end
   end,
   settingsRows = function(u)
-    return { { text = "Quit", fg = colors.orange, onClick = function()
+    local allowed = mayQuit()
+    return { { text = allowed and "Quit" or "Quit (not allowed)",
+      fg = allowed and colors.orange or colors.gray, onClick = function()
+      local ok, why = mayQuit()
+      if not ok then u.status = why return end
       local pw = u.prompt("Password", "", "*")
       u.busy("Checking...")
       if sec.unwrapKey(pair.wrapped, pw) then u.quit = true else u.status = "Wrong password" end
