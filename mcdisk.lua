@@ -15,7 +15,7 @@
 -- installed (terminal or display) and keeps the pairing.
 
 local KEY_FILE = "mcdisplay.key"
-local PROGRAMS = { "mcdisplay", "mcterminal", "mcstatus" }
+local PROGRAMS = { "mcdisplay", "mcterminal", "mcstatus", "mckitchen" }
 
 local diskDir = fs.getDir(shell.getRunningProgram())
 local function onDisk(name) return fs.exists(fs.combine(diskDir, name)) end
@@ -31,9 +31,11 @@ term.setCursorPos(1, 1)
 local PROGRAM
 if diskKey then
   PROGRAM = onDisk("mcterminal.lua") and "mcterminal" or onDisk("mcstatus.lua") and "mcstatus"
+    or onDisk("mckitchen.lua") and "mckitchen"
     or "mcdisplay"
 elseif paired then
   PROGRAM = fs.exists("mcterminal.lua") and "mcterminal" or fs.exists("mcstatus.lua") and "mcstatus"
+    or fs.exists("mckitchen.lua") and "mckitchen"
     or "mcdisplay"
 else
   printError("This disk has no pairing key. For a new device, make a")
@@ -41,6 +43,7 @@ else
   return
 end
 local KIND = PROGRAM == "mcterminal" and "Terminal" or PROGRAM == "mcstatus" and "Status board"
+  or PROGRAM == "mckitchen" and "Kitchen"
   or "Display"
 
 print("McDisplay - " .. KIND:lower() .. (diskKey and " pairing" or " update") .. " from disk")

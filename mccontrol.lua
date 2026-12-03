@@ -371,11 +371,25 @@ local function main()
     return { title = db.global.title, orders = list }
   end
 
+  -- What a kitchen display shows: every open order with its items
+  local function kitchenState()
+    local list = {}
+    for _, o in ipairs(orders.open) do
+      local items = {}
+      for _, l in ipairs(o.items or {}) do items[#items + 1] = { name = l.name, qty = l.qty } end
+      list[#list + 1] = { no = o.no, status = o.status, terminal = o.terminal, time = o.time,
+        items = items }
+    end
+    return { orders = list }
+  end
+
   local function pushTo(name)
     local d = db.displays[name]
     if not d then return end
     local msg = { type = "state" }
-    if menu.isStatusBoard(d) then msg.board = boardState(d) else msg.menu = menu.resolve(db, d) end
+    if menu.isStatusBoard(d) then msg.board = boardState(d)
+    elseif menu.isKitchen(d) then msg.kitchen = kitchenState()
+    else msg.menu = menu.resolve(db, d) end
     local tag = dev.adminTag(sec, db.admin)
     if devAdmin[name] ~= nil and devAdmin[name] ~= tag then
       msg.admin = db.admin
@@ -388,10 +402,10 @@ local function main()
     for name in pairs(db.displays) do pushTo(name) end
   end
 
-  -- After any order change: the status boards show the new state
+  -- After any order change: status boards and kitchens show the new state
   local function pushBoards()
     for name, d in pairs(db.displays) do
-      if menu.isStatusBoard(d) then pushTo(name) end
+      if menu.isStatusBoard(d) or menu.isKitchen(d) then pushTo(name) end
     end
   end
 
@@ -538,6 +552,15 @@ local function main()
         no = ok and res or nil, err = (not ok) and res or nil,
       })
       if ok then pushBoards(); broadcastSnapshots() end
+    elseif msg.type == "kitchen_action" and menu.isKitchen(d) then
+      -- Kitchen: next/previous status, or collected (done)
+      local ok, err
+      if msg.status == "done" then
+        ok, err = applyAction("finishOrder", { no = msg.no, status = "done" }, name)
+      else
+        ok, err = applyAction("setOrderStatus", { no = msg.no, status = msg.status }, name)
+      end
+      sendSigned(d, name, "c2d", { type = "kitchen_result", req = msg.req, ok = ok, err = err })
     end
     if not wasOnline then broadcastSnapshots() end
     return true
@@ -619,7 +642,8 @@ local function main()
     return db.displays[name] ~= nil
   end
 
-  local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua", status = "mcstatus.lua" }
+  local PROGRAMS = { display = "mcdisplay.lua", terminal = "mcterminal.lua", status = "mcstatus.lua",
+    kitchen = "mckitchen.lua" }
 
   -- Copy files { {from here, to name on mount}, ... }. Checks that all exist
   -- and fit before writing anything. Returns nil or a problem.
@@ -710,6 +734,7 @@ local function main()
       { "mcdisplay.lua", "mcdisplay.lua" },
       { "mcterminal.lua", "mcterminal.lua" },
       { "mcstatus.lua", "mcstatus.lua" },
+      { "mckitchen.lua", "mckitchen.lua" },
       { "mcsecure.lua", "mcsecure.lua" },
       { "mcdevice.lua", "mcdevice.lua" },
       { "mcupdate.lua", "mcupdate.lua" },
@@ -860,6 +885,7 @@ local function main()
   end
 
   local KIND_LABEL = { display = "menu board", terminal = "terminal", status = "status board",
+    kitchen = "kitchen",
     pocket = "pocket" }
 
   -- Ask for a device name; nil when cancelled or invalid (status says why).
@@ -899,6 +925,8 @@ local function main()
         pairWith("Terminal name", isDisplay, function(n) return pairDisplay(n, "terminal") end))
       option("Order status board", "makes a floppy disk",
         pairWith("Status board name", isDisplay, function(n) return pairDisplay(n, "status") end))
+      option("Kitchen display (touch)", "makes a floppy disk",
+        pairWith("Kitchen name", isDisplay, function(n) return pairDisplay(n, "kitchen") end))
       option("Pocket remote", "pocket goes into the drive",
         pairWith("Pocket name", isPocket, function(n) return pairPocket(ui, n) end))
       for _, line in ipairs({

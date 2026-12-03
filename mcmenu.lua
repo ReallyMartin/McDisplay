@@ -53,18 +53,23 @@ function M.newId(db, prefix)
   return prefix .. db.nextId
 end
 
--- kind: "display" (menu board, the default), "terminal" (order kiosk) or
--- "status" (order status board: shows open orders, no menu)
+-- kind: "display" (menu board, the default), "terminal" (order kiosk),
+-- "status" (order status board) or "kitchen" (kitchen display); the last two
+-- show orders, not the menu
 function M.newDisplay(db, kind)
+  kind = kind or "display"
   local secs = {}
-  if kind ~= "status" then
+  if kind == "display" or kind == "terminal" then
     for _, s in ipairs(db.sections) do secs[#secs + 1] = s.id end
   end
-  return { closed = false, sections = secs, hidden = {}, kind = kind or "display" }
+  return { closed = false, sections = secs, hidden = {}, kind = kind }
 end
 
 function M.isTerminal(d) return d ~= nil and d.kind == "terminal" end
 function M.isStatusBoard(d) return d ~= nil and d.kind == "status" end
+function M.isKitchen(d) return d ~= nil and d.kind == "kitchen" end
+-- Menu boards and terminals show (part of) the menu; the others show orders
+function M.showsMenu(d) return d ~= nil and not M.isStatusBoard(d) and not M.isKitchen(d) end
 
 -- Order status: "open" (received) -> "preparing" -> "ready"
 M.ORDER_STATUS = { open = "RECEIVED", preparing = "PREPARING", ready = "READY" }
@@ -177,7 +182,10 @@ end
 
 function A.setAllClosed(db, a)
   if type(a.closed) ~= "boolean" then return false, "Bad value" end
-  for _, d in pairs(db.displays) do d.closed = a.closed end
+  -- The kitchen keeps working while the restaurant is closed
+  for _, d in pairs(db.displays) do
+    if not M.isKitchen(d) then d.closed = a.closed end
+  end
   return true, "all"
 end
 
@@ -231,7 +239,7 @@ function A.addSection(db, a)
   local s = { id = M.newId(db, "s"), title = a.title, items = {} }
   db.sections[#db.sections + 1] = s
   for _, d in pairs(db.displays) do
-    if not M.isStatusBoard(d) then d.sections[#d.sections + 1] = s.id end
+    if M.showsMenu(d) then d.sections[#d.sections + 1] = s.id end
   end
   return true, "all"
 end
@@ -623,16 +631,17 @@ function M.newUI(store, opts)
         local d = db.displays[name]
         local paired, on = store.isPaired(name), store.isOnline(name)
         local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
-        local open = d.closed and "CLOSED" or "OPEN"
+        local kitchen = M.isKitchen(d)     -- always on: no open/closed
+        local open = kitchen and "orders" or (d.closed and "CLOSED" or "OPEN")
         local kind = M.isTerminal(d) and "terminal" or M.isStatusBoard(d) and "status"
-          or (#d.sections .. " sect.")
+          or kitchen and "kitchen" or (#d.sections .. " sect.")
         local row = {
           fg = not paired and colors.red or not on and colors.gray
-            or (d.closed and colors.orange or colors.white),
+            or ((d.closed and not kitchen) and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
-          buttons = { { d.closed and "Open" or "Close", function()
+          buttons = not kitchen and { { d.closed and "Open" or "Close", function()
             act("setClosed", { name = name, closed = not d.closed })
-          end } },
+          end } } or nil,
         }
         if NARROW then
           -- name with its button, then the details below it
@@ -682,16 +691,18 @@ function M.newUI(store, opts)
           or (n .. " open" .. (ready > 0 and (", " .. ready .. " ready") or "")),
           n > 0 and colors.orange or nil, function() pushScreen(ordersScreen()) end)
       end
-      local boards, terms, status, problems, closed = 0, 0, 0, 0, 0
+      local boards, terms, status, kitchens, problems, closed = 0, 0, 0, 0, 0, 0
       for name, d in pairs(db.displays) do
         if M.isTerminal(d) then terms = terms + 1
         elseif M.isStatusBoard(d) then status = status + 1
+        elseif M.isKitchen(d) then kitchens = kitchens + 1
         else boards = boards + 1 end
         if not store.isPaired(name) or not store.isOnline(name) then problems = problems + 1 end
-        if d.closed then closed = closed + 1 end
+        if d.closed and not M.isKitchen(d) then closed = closed + 1 end
       end
       local info = boards .. " boards, " .. terms .. " terminals"
       if status > 0 then info = info .. ", " .. status .. " status" end
+      if kitchens > 0 then info = info .. ", " .. kitchens .. " kitchen" end
       if problems > 0 then info = info .. ", " .. problems .. " offline" end
       if closed > 0 then info = info .. ", " .. closed .. " closed" end
       entry("Menu boards & terminals", info, problems > 0 and colors.red or nil,
@@ -730,6 +741,33 @@ function M.newUI(store, opts)
     return { build = function(db)
       local d = db.displays[name]
       if not d then return nil end
+      if M.isKitchen(d) then
+        -- Nothing to set up: staff work through the orders on the display
+        local state = not store.isPaired(name) and "not paired"
+          or store.isOnline(name) and "online" or "offline"
+        return {
+          title = name .. " (" .. state .. ")",
+          toolbar = {
+            { "< Back", popScreen },
+            { "Orders", function() pushScreen(ordersScreen()) end },
+            { "Forget", function()
+              if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
+                popScreen()
+              end
+            end },
+          },
+          rows = {
+            { text = "Kitchen display (touch).", fg = colors.yellow },
+            { text = "" },
+            { text = "Shows every open order with", fg = colors.lightGray },
+            { text = "its items. Staff move orders", fg = colors.lightGray },
+            { text = "along: Start, Ready, Collected.", fg = colors.lightGray },
+            { text = "" },
+            { text = "Always on (Close all skips it).", fg = colors.lightGray },
+          },
+          help = "Kitchen display",
+        }
+      end
       if M.isStatusBoard(d) then
         -- Nothing to set up: it shows the open orders and their status
         local state = not store.isPaired(name) and "not paired"

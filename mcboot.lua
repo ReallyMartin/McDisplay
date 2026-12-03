@@ -39,6 +39,8 @@ end
 
 if fs.exists("mcterminal.lua") then
   shell.run("mcterminal")
+elseif fs.exists("mckitchen.lua") then
+  shell.run("mckitchen")
 elseif fs.exists("mcstatus.lua") then
   shell.run("mcstatus")
 elseif fs.exists("mcpocket.lua") then
