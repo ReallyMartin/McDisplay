@@ -134,6 +134,7 @@ end
 -- Orders (from the controller)
 ---------------------------------------------------------------------------
 local ORDERS = nil          -- { {no, status, terminal, time, items = {{name, qty}}} }
+local CLOSED = false        -- closed on the controller: no orders, no buttons
 local lastNews = 0
 local message = "Not paired"
 local subMessage = "Insert a pairing disk from the controller"
@@ -170,6 +171,7 @@ local function setOrders(k)
     end
   end
   ORDERS, lastNews = list, os.epoch("utc")
+  CLOSED = k.closed == true
   return nos
 end
 
@@ -443,6 +445,12 @@ local function draw()
     return
   end
 
+  if CLOSED then
+    center(math.floor(H / 2) - 1, "Kitchen closed", C_GOLD, C_BOARD)
+    center(math.floor(H / 2) + 1, "Open it on the controller or a pocket", C_MUTED, C_BOARD)
+    return
+  end
+
   local top, bottom = 3, H - 4
   if os.epoch("utc") - lastNews > STALE * 1000 then
     center(2, "No connection to the controller - may be out of date", C_BRAND, C_BOARD)
@@ -630,7 +638,11 @@ local function run()
           dev.writeTable(KEY_FILE, PAIR)
         end
         local nos = setOrders(msg.kitchen)
-        if nos then
+        if nos and CLOSED then
+          known = nil            -- reopening must not chime for old orders
+          pending, confirmNo = nil, nil
+          redraw = true
+        elseif nos then
           if known then
             for no in pairs(nos) do
               if not known[no] then chime(); break end

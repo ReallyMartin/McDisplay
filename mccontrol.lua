@@ -371,8 +371,10 @@ local function main()
     return { title = db.global.title, orders = list }
   end
 
-  -- What a kitchen display shows: every open order with its items
-  local function kitchenState()
+  -- What a kitchen display shows: every open order with its items.
+  -- A closed kitchen gets no orders.
+  local function kitchenState(d)
+    if d.closed then return { closed = true, orders = {} } end
     local list = {}
     for _, o in ipairs(orders.open) do
       local items = {}
@@ -388,7 +390,7 @@ local function main()
     if not d then return end
     local msg = { type = "state" }
     if menu.isStatusBoard(d) then msg.board = boardState(d)
-    elseif menu.isKitchen(d) then msg.kitchen = kitchenState()
+    elseif menu.isKitchen(d) then msg.kitchen = kitchenState(d)
     else msg.menu = menu.resolve(db, d) end
     local tag = dev.adminTag(sec, db.admin)
     if devAdmin[name] ~= nil and devAdmin[name] ~= tag then

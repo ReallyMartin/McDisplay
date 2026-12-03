@@ -182,10 +182,7 @@ end
 
 function A.setAllClosed(db, a)
   if type(a.closed) ~= "boolean" then return false, "Bad value" end
-  -- The kitchen keeps working while the restaurant is closed
-  for _, d in pairs(db.displays) do
-    if not M.isKitchen(d) then d.closed = a.closed end
-  end
+  for _, d in pairs(db.displays) do d.closed = a.closed end
   return true, "all"
 end
 
@@ -631,17 +628,16 @@ function M.newUI(store, opts)
         local d = db.displays[name]
         local paired, on = store.isPaired(name), store.isOnline(name)
         local state = not paired and "NOT PAIRED" or (on and "online" or "offline")
-        local kitchen = M.isKitchen(d)     -- always on: no open/closed
-        local open = kitchen and "orders" or (d.closed and "CLOSED" or "OPEN")
+        local open = d.closed and "CLOSED" or "OPEN"
         local kind = M.isTerminal(d) and "terminal" or M.isStatusBoard(d) and "status"
-          or kitchen and "kitchen" or (#d.sections .. " sect.")
+          or M.isKitchen(d) and "kitchen" or (#d.sections .. " sect.")
         local row = {
           fg = not paired and colors.red or not on and colors.gray
-            or ((d.closed and not kitchen) and colors.orange or colors.white),
+            or (d.closed and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
-          buttons = not kitchen and { { d.closed and "Open" or "Close", function()
+          buttons = { { d.closed and "Open" or "Close", function()
             act("setClosed", { name = name, closed = not d.closed })
-          end } } or nil,
+          end } },
         }
         if NARROW then
           -- name with its button, then the details below it
@@ -698,7 +694,7 @@ function M.newUI(store, opts)
         elseif M.isKitchen(d) then kitchens = kitchens + 1
         else boards = boards + 1 end
         if not store.isPaired(name) or not store.isOnline(name) then problems = problems + 1 end
-        if d.closed and not M.isKitchen(d) then closed = closed + 1 end
+        if d.closed then closed = closed + 1 end
       end
       local info = boards .. " boards, " .. terms .. " terminals"
       if status > 0 then info = info .. ", " .. status .. " status" end
@@ -749,6 +745,9 @@ function M.newUI(store, opts)
           title = name .. " (" .. state .. ")",
           toolbar = {
             { "< Back", popScreen },
+            { d.closed and "CLOSED" or "OPEN", function()
+              act("setClosed", { name = name, closed = not d.closed })
+            end, d.closed and colors.red or colors.green },
             { "Orders", function() pushScreen(ordersScreen()) end },
             { "Forget", function()
               if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
@@ -763,7 +762,8 @@ function M.newUI(store, opts)
             { text = "its items. Staff move orders", fg = colors.lightGray },
             { text = "along: Start, Ready, Collected.", fg = colors.lightGray },
             { text = "" },
-            { text = "Always on (Close all skips it).", fg = colors.lightGray },
+            { text = d.closed and "CLOSED: shows 'Kitchen closed'." or "OPEN: shows the orders.",
+              fg = d.closed and colors.orange or colors.lightGray },
           },
           help = "Kitchen display",
         }
