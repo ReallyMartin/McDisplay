@@ -337,13 +337,40 @@ local function main()
     return db.displays[name] ~= nil
   end
 
-  -- Display: fresh key on a floppy. Returns a status message.
+  -- Display: fresh key on a floppy, plus the display program and an
+  -- installer (mcdisk.lua as the disk's startup.lua), so booting a new
+  -- computer next to the disk sets it up. Returns a status message.
+  local DISK_FILES = { -- file on the controller -> name on the disk
+    { "mcdisplay.lua", "mcdisplay.lua" },
+    { "mcsecure.lua", "mcsecure.lua" },
+    { "mcdisk.lua", "startup.lua" },
+  }
+
   local function pairDisplay(name)
     if nameTaken(name, "display") then return "A pocket already uses that name" end
     local drv = findDisk()
     if not drv then return "Put a floppy into a disk drive attached here" end
+    local mount = drv.getMountPath()
+
+    -- Check everything before writing anything, so a failure keeps the old key
+    local needed = 1024   -- key file
+    for _, f in ipairs(DISK_FILES) do
+      local src = programFile(f[1])
+      if not fs.exists(src) then return "Missing " .. f[1] .. " here - run the installer again" end
+      needed = needed + fs.getSize(src)
+      local dest = fs.combine(mount, f[2])
+      if fs.exists(dest) then needed = needed - fs.getSize(dest) end
+    end
+    if fs.getFreeSpace(mount) < needed then return "Disk too full - use an empty floppy" end
+
+    for _, f in ipairs(DISK_FILES) do
+      local dest = fs.combine(mount, f[2])
+      if fs.exists(dest) then fs.delete(dest) end
+      fs.copy(programFile(f[1]), dest)
+    end
+
     local key = sec.toHex(sec.randomBytes(32))
-    local f = fs.open(fs.combine(drv.getMountPath(), DISPLAY_KEY), "w")
+    local f = fs.open(fs.combine(mount, DISPLAY_KEY), "w")
     if not f then return "Could not write to the disk" end
     f.write(textutils.serialize({
       name = name, key = key, controllerId = os.getComputerID(), admin = db.admin,
@@ -357,7 +384,7 @@ local function main()
     lastSeq[name], lastSeen[name] = nil, nil
     save()
     broadcastSnapshots()
-    return "Disk ready: put it in a drive at '" .. name .. "'"
+    return "Disk ready: put it in a drive next to '" .. name .. "' and turn it on"
   end
 
   -- Pocket: key wrapped with the pocket password, plus the programs.

@@ -370,20 +370,29 @@ function M.newUI(store, opts)
 
   local function hit(x1, x2, y, fn) hits[#hits + 1] = { x1, x2, y, fn } end
 
+  -- Columns: the first one shrinks (down to 8), the others keep their width
+  -- `w` and are dropped from the right when they don't fit. A column with
+  -- `rest = true` takes whatever is left (dropped if fewer than 4 remain).
   local function layoutCols(cols, avail)
     local first = cols[1]
-    local used, take = 0, {}
+    local minFirst = math.min(first.w, 8)
+    local used, take, restCol = 0, {}, nil
     for i = 2, #cols do
       local c = cols[i]
-      if math.min(first.w, 8) + used + c.w <= avail then
+      if c.rest then
+        if minFirst + used + 4 <= avail then restCol = c end
+        break
+      elseif minFirst + used + c.w <= avail then
         used = used + c.w
         take[#take + 1] = c
       else
         break
       end
     end
-    local s = pad(first.t, math.min(first.w, avail - used))
+    local firstW = math.min(first.w, avail - used - (restCol and 4 or 0))
+    local s = pad(first.t, firstW)
     for _, c in ipairs(take) do s = s .. pad(c.t, c.w) end
+    if restCol then s = s .. fit(restCol.t, avail - firstW - used) end
     return s
   end
 
@@ -793,14 +802,14 @@ function M.newUI(store, opts)
     return { build = function(db)
       local g = db.global
       local function textField(label, key, required)
-        return { cols = { { t = label .. ":", w = 14 }, { t = g[key] or "", w = 60 } },
+        return { cols = { { t = label .. ":", w = 14 }, { t = g[key] or "", rest = true } },
           onClick = function()
             local v = prompt(label, g[key] or "")
             if v ~= "" or not required then act("setGlobal", { key = key, value = v }) end
           end }
       end
       local function subtitleField(n)
-        return { cols = { { t = "Subtitle " .. n .. ":", w = 14 }, { t = g.subtitle[n] or "", w = 60 } },
+        return { cols = { { t = "Subtitle " .. n .. ":", w = 14 }, { t = g.subtitle[n] or "", rest = true } },
           onClick = function()
             act("setSubtitle", { n = n, text = prompt("Subtitle " .. n, g.subtitle[n] or "") })
           end }
@@ -810,7 +819,7 @@ function M.newUI(store, opts)
         subtitleField(1), subtitleField(2), subtitleField(3),
         textField("Footer", "footer"),
         textField("Currency", "currency", true),
-        { cols = { { t = "Page time:", w = 14 }, { t = g.rotateSeconds .. " s", w = 10 } },
+        { cols = { { t = "Page time:", w = 14 }, { t = g.rotateSeconds .. " s", rest = true } },
           onClick = function()
             local v = promptNumber("Seconds per page", g.rotateSeconds, 1)
             if v then act("setGlobal", { key = "rotateSeconds", value = v }) end
