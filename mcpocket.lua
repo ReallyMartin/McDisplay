@@ -242,6 +242,8 @@ local function netLoop()
           snap, lastSnap = msg, os.epoch("utc")
           rememberPerms(msg.perms)
           bootFixed = {}   -- the controller has had our hello
+          noteNewOrders(msg.orders)
+          os.queueEvent("mc_redraw")   -- show it now, not at the next timer
         elseif msg.type == "boot_fix" and type(msg.data) == "string" and #msg.data < 16384
             and load(msg.data, "=startup", "t", {}) then
           -- The controller's own startup file (signed by it): put it back
@@ -256,8 +258,6 @@ local function netLoop()
             if ui then ui.status = "Startup file restored by the controller" end
             os.queueEvent("mc_redraw")
           end
-          noteNewOrders(msg.orders)
-          os.queueEvent("mc_redraw")
         elseif msg.type == "result" and type(msg.req) == "number" and waiting[msg.req] then
           results[msg.req] = msg
           os.queueEvent("mcp_result", msg.req)
@@ -280,8 +280,10 @@ local function netLoop()
         -- an update chunk did not arrive: retried or given up
       elseif ev == "timer" and a == helloTimer then
         sendHello()
-        helloTimer = os.startTimer(HELLO)
+        -- Not connected yet (a lost message): try again soon
+        helloTimer = os.startTimer((link.key and not connected()) and 2 or HELLO)
       elseif ev == "mcp_unlocked" then
+        helloTimer = os.startTimer(2)   -- again in 2 s if no answer comes
         sendHello()
         if updater then updater.resume() end
       elseif ev == "peripheral_detach" and a == modemName then
