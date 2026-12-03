@@ -982,53 +982,90 @@ local function main()
   end
 
   -- Everything paired with this controller, in one place
-  local devicesScreen = function()
+  -- One device: kind, connection, program, key, and what can be done
+  local deviceScreen = function(name, isPocket)
     return { build = function()
-      local rows = {}
-      if not okUpd then
-        rows[1] = { text = "mcupdate.lua missing - run the installer", fg = colors.red }
+      local entry = isPocket and db.remotes[name] or db.displays[name]
+      if not entry then return nil end
+      local kind = isPocket and "pocket" or (entry.kind or "display")
+      local online = isPocket and remoteOnline(name) or isOnline(name)
+      local dir = isPocket and "c2p" or "c2d"
+      local s, c = updateStatus(name, kind)
+      local keyS, keyC
+      if not entry.key then keyS, keyC = "none (not paired)", colors.red
+      elseif entry.rekey then
+        keyS, keyC = online and "new key being sent" or "new key waits until online", colors.yellow
+      else keyS, keyC = "active", colors.green end
+
+      local function row(label, value, fg)
+        return { cols = { { t = label, w = 13 }, { t = value, rest = true } }, fg = fg }
       end
-      local function add(name, kind, entry, online, button, dir)
-        local s, c = updateStatus(name, kind)
-        if entry.rekey then
-          -- a rotation waiting for the device (it gets it on its next hello)
-          s, c = online and "new key: sending" or "new key: when online", colors.yellow
-        end
-        rows[#rows + 1] = {
-          cols = {
-            { t = name, w = 16 },
-            { t = KIND_LABEL[kind] or kind, w = 11 },
-            { t = s, rest = true },
-          },
-          fg = (online or entry.rekey) and c or colors.gray,
-          buttons = entry.key and {
-            { "New key", function()
-              rotateKey(entry, name, dir)
-              ui.status = "New key for '" .. name .. "' sent"
-            end },
-            button,
-          } or { button },
-        }
+      local rows = {
+        row("Type:", KIND_LABEL[kind] or kind),
+        row("Connection:", online and "online" or "offline", online and colors.green or colors.gray),
+        row("Program:", s, c),
+        row("Key:", keyS, keyC),
+        { text = "" },
+        { text = "New key: rotates the key over the air.", fg = colors.lightGray },
+        { text = isPocket and "Revoke: the pocket stops working at once."
+            or "New disk: pairs it again with a floppy disk.", fg = colors.lightGray },
+      }
+
+      local toolbar = { { "< Back", ui.popScreen } }
+      if entry.key then
+        toolbar[#toolbar + 1] = { "New key", function()
+          rotateKey(entry, name, dir)
+          ui.status = "New key for '" .. name .. "' sent"
+        end, colors.orange }
       end
-      for _, name in ipairs(menu.sortedKeys(db.displays)) do
-        local d = db.displays[name]
-        local kind = d.kind or "display"
-        add(name, kind, d, isOnline(name), { "New disk", function()
-          if ui.confirm("New pairing disk for '" .. name .. "' (old key stops working)") then
-            ui.status = pairDisplay(name, kind)
-          end
-        end }, "c2d")
-      end
-      for _, name in ipairs(menu.sortedKeys(db.remotes)) do
-        add(name, "pocket", db.remotes[name], remoteOnline(name), { "Revoke", function()
+      if isPocket then
+        toolbar[#toolbar + 1] = { "Revoke", function()
           if ui.confirm("Revoke pocket '" .. name .. "'") then
             db.remotes[name] = nil
             forgetDevice(name)
             save()
             ui.status = "Revoked: its messages are now rejected"
           end
-        end }, "c2p")
+        end, colors.red }
+      else
+        toolbar[#toolbar + 1] = { "New disk", function()
+          if ui.confirm("New pairing disk for '" .. name .. "' (old key stops working)") then
+            ui.status = pairDisplay(name, kind)
+          end
+        end }
       end
+      return { title = name, toolbar = toolbar, rows = rows, help = "Device details" }
+    end }
+  end
+
+  local devicesScreen = function()
+    return { build = function()
+      local rows = {}
+      if not okUpd then
+        rows[1] = { text = "mcupdate.lua missing - run the installer", fg = colors.red }
+      end
+      -- Table: name, type, connection, program/key status
+      local function cols(a, b, c2, d)
+        return { { t = a, w = 17 }, { t = b, w = 13 }, { t = c2, w = 9 }, { t = d, rest = true } }
+      end
+      rows[#rows + 1] = { cols = cols("NAME", "TYPE", "LINK", "STATUS"), fg = colors.lightGray }
+      local function add(name, kind, entry, online, isPocket)
+        local s, c = updateStatus(name, kind)
+        if entry.rekey then s, c = "new key pending", colors.yellow end
+        rows[#rows + 1] = {
+          cols = cols(name, KIND_LABEL[kind] or kind, online and "online" or "offline", s),
+          fg = (online or entry.rekey) and c or colors.gray,
+          onClick = function() ui.pushScreen(deviceScreen(name, isPocket)) end,
+        }
+      end
+      for _, name in ipairs(menu.sortedKeys(db.displays)) do
+        local d = db.displays[name]
+        add(name, d.kind or "display", d, isOnline(name), false)
+      end
+      for _, name in ipairs(menu.sortedKeys(db.remotes)) do
+        add(name, "pocket", db.remotes[name], remoteOnline(name), true)
+      end
+      if next(db.displays) == nil and next(db.remotes) == nil then rows = {} end
       if #rows == 0 then
         rows[1] = { text = "Nothing paired yet. Use '+ Pair device'.", fg = colors.lightGray }
       end
@@ -1056,7 +1093,7 @@ local function main()
           end, colors.orange },
         },
         rows = rows,
-        help = "Grey = offline. New key: rotates its key over the air.",
+        help = "Click a device for its key and pairing options",
       }
     end }
   end
