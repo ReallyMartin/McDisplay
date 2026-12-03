@@ -163,7 +163,8 @@ local function setMenu(menu)
     local items = {}
     for _, it in ipairs(type(s.items) == "table" and s.items or {}) do
       if type(it.id) == "string" and type(it.price) == "number" then
-        items[#items + 1] = { id = it.id, name = tostring(it.name or "?"), price = it.price }
+        items[#items + 1] = { id = it.id, name = tostring(it.name or "?"), price = it.price,
+          soldOut = it.soldOut == true }
       end
     end
     if #items > 0 then
@@ -207,7 +208,9 @@ end
 local function reconcileCart()
   local avail = {}
   for _, s in ipairs(VIEW.sections) do
-    for _, it in ipairs(s.items) do avail[it.id] = it end
+    for _, it in ipairs(s.items) do
+      if not it.soldOut then avail[it.id] = it end   -- sold out: out of the cart
+    end
   end
   local kept, changed = {}, false
   for _, l in ipairs(cart) do
@@ -431,6 +434,7 @@ local function resetOrder()
 end
 
 local function addToCart(it)
+  if it.soldOut then notice = "Sorry, that is sold out"; return end
   for _, l in ipairs(cart) do
     if l.id == it.id then
       if l.qty >= MAX_QTY then notice = "At most " .. MAX_QTY .. " of one item"; return end
@@ -507,6 +511,15 @@ local function drawMenu()
 
   list(#items, math.min(y + 2, H - 5), H - 5, function(idx, ry)
     local it = items[idx]
+    if it.soldOut then
+      -- Crossed out: grey name with a line (\140) through every gap and
+      -- past both ends, "SOLD OUT" in red where price and buttons would be
+      local nameW = W - 2 - 9 - 1
+      local name = fit(it.name, nameW - 2):gsub(" ", "\140")
+      text(2, ry, "\140" .. name .. "\140", C_MUTED, C_BOARD)
+      text(W - 8, ry, "SOLD OUT", C_BRAND, C_BOARD)
+      return
+    end
     local add = function() addToCart(it) end
     local priceS = money(it.price)
     local q = qtyOf[it.id]

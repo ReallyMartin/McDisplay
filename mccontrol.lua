@@ -381,7 +381,9 @@ local function main()
     end
     local avail = {}
     for _, s in ipairs(menu.resolve(db, d).sections) do
-      for _, it in ipairs(s.items) do avail[it.id] = it end
+      for _, it in ipairs(s.items) do
+        if not it.soldOut then avail[it.id] = it end   -- shown, but not orderable
+      end
     end
     return addOrder(name, avail, msg, ORDER_GAP)
   end

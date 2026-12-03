@@ -164,11 +164,13 @@ function M.resolve(db, d)
     if s then
       local items = {}
       for _, it in ipairs(s.items) do
-        if not it.soldOut and not L.hidden[it.id] then
-          items[#items + 1] = { id = it.id, name = it.name, price = it.price, tag = it.tag }
+        if not L.hidden[it.id] then
+          -- Sold out items stay on the menu (crossed out, "SOLD OUT")
+          items[#items + 1] = { id = it.id, name = it.name, price = it.price, tag = it.tag,
+            soldOut = it.soldOut or nil }
         end
       end
-      -- A section whose items are all sold out/hidden is left out
+      -- A section whose items are all hidden is left out
       if #items > 0 then
         menu.sections[#menu.sections + 1] = { title = s.title, items = items }
       end

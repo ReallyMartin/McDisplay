@@ -613,7 +613,32 @@ local function drawPriceRight(value, rightCol, row, k)
   return curCol
 end
 
+local SOLD_OUT = "SOLD OUT"
+
+-- Sold out: the name in grey, crossed out, and "SOLD OUT" in red where
+-- the price would be (smaller if it would crowd out the name). Line and
+-- letters share one colour, so no cell needs more than two colours.
+local function drawSoldOut(item, x, w, row, k)
+  local y0, left = cellY(row), cellX(x)
+  local s = k
+  while s > 1 and math.ceil(textWidth(FONT_ITEM, SOLD_OUT, s) / 2) > w / 2 do s = s - 1 end
+  local labelW = math.ceil(textWidth(FONT_ITEM, SOLD_OUT, s) / 2)
+  local labelCol = x + w - labelW
+  -- smaller label: centred on the item line
+  local ly = y0 + math.floor(FONT_ITEM.height * (k - s) / 2)
+  drawText(FONT_ITEM, SOLD_OUT, cellX(labelCol), ly, C_BRAND, s)
+
+  local nameMax = (labelCol - 2 - x) * 2
+  if nameMax < 4 then return end
+  local name = fitFont(FONT_ITEM, item.name or "?", nameMax, k)
+  local nameW = drawText(FONT_ITEM, name, left, y0, C_MUTED, k)
+  local t = math.max(1, math.floor(k / 2))
+  local mid = y0 + math.floor(FONT_ITEM.height * k / 2) - math.floor(t / 2)
+  fillPx(left - 1, mid, nameW + 2, t, C_MUTED)
+end
+
 local function drawItem(item, x, w, row, k)
+  if item.soldOut then return drawSoldOut(item, x, w, row, k) end
   local y0 = cellY(row)
   local left = cellX(x)
 
