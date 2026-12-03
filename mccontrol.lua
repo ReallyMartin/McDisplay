@@ -228,6 +228,15 @@ local function main()
     local okRel, rel = pcall(upd.release, sec, PROGRAM_DIR)
     if okRel then release = rel end
   end
+  -- The pockets' startup file (mcboot.lua as startup.lua). Updates never
+  -- touch it, so pockets report its hash and get this copy back when it
+  -- differs (tampered with, or from an older install).
+  local bootData = nil
+  do
+    local f = fs.open(programFile("mcboot.lua"), "rb")
+    if f then bootData = f.readAll(); f.close() end
+  end
+  local bootHash = bootData and sec.toHex(sec.sha256(bootData)) or nil
   -- name -> version the device reported (false = program without updates),
   -- version it rolled back, { percent, time } of a running download
   local devVer, devBad, devProgress = {}, {}, {}
@@ -687,6 +696,19 @@ local function main()
       sendSnapshot(name)
       updateHello(r, name, "c2p", "pocket", msg)
       if r.rekey then rotateKey(r, name, "c2p") end
+      -- Startup file check (pockets from before this send no hash)
+      if type(msg.boot) == "string" and bootHash and msg.boot ~= bootHash then
+        secEvent("warn", "Pocket '" .. name .. "': startup file differed (changed, or an older"
+          .. " install) - restored", "boot|" .. name)
+        sendSigned(r, name, "c2p", { type = "boot_fix", data = bootData })
+      end
+      -- What the pocket cleaned up by itself when it started
+      if type(msg.fixed) == "table" and #msg.fixed > 0 then
+        local list = {}
+        for i = 1, math.min(#msg.fixed, 5) do list[i] = dev.fit(tostring(msg.fixed[i]), 20) end
+        secEvent("warn", "Pocket '" .. name .. "' removed at start: " .. table.concat(list, ", "),
+          "fixed|" .. name)
+      end
     elseif msg.type == "update_get" then
       serveChunk(r, name, "c2p", "pocket", msg)
       return true, true
@@ -881,17 +903,81 @@ local function main()
     return "Update disk ready: on a device press Ctrl+T, enter the password, type disk/startup"
   end
 
-  -- New programs onto a paired pocket in the drive; its key stays
-  local function updatePocket()
+  -- Check a paired pocket in the drive and put it back the way the
+  -- controller set it up: its startup file and programs, nothing else that
+  -- runs at boot, boot settings as they should be. Its key stays.
+  -- Runs by itself when a pocket goes into the drive (diskLoop).
+  local POCKET_KEEP = { [POCKET_KEY] = true, ["mcpocket.perms"] = true, [".settings"] = true,
+    ["mcupdate.bad"] = true }
+  for _, f in ipairs(POCKET_FILES) do POCKET_KEEP[f[2]] = true end
+
+  local function repairPocket(mount)
+    if not mount or not fs.exists(fs.combine(mount, POCKET_KEY)) then
+      return nil, "That is not a paired pocket - pair it with + Pair device"
+    end
+    local pair = dev.readTable(fs.combine(mount, POCKET_KEY))
+    local name = type(pair) == "table" and type(pair.name) == "string" and pair.name or "?"
+    local found = {}   -- signs of tampering
+
+    -- 1. The startup file: updates never change it, so any difference
+    --    means it was edited (or it is from an older install)
+    local start = fs.combine(mount, "startup.lua")
+    local sf = fs.exists(start) and not fs.isDir(start) and fs.open(start, "rb")
+    local current = sf and sf.readAll()
+    if sf then sf.close() end
+    if bootData and current ~= bootData then found[#found + 1] = "startup.lua changed" end
+
+    -- 2. Anything else the shell would run at boot, update leftovers that
+    --    mcboot.lua could "restore", and unknown files
+    local unknown = {}
+    for _, f in ipairs(fs.list(mount)) do
+      local p = fs.combine(mount, f)
+      if f == "startup" or (f:match("^startup") and f ~= "startup.lua") then
+        fs.delete(p); found[#found + 1] = f .. " removed"
+      elseif f == "mcupdate.pending" or f:match("%.bak$") or f:match("%.new$") or f:match("%.tmp$") then
+        fs.delete(p)
+      elseif not POCKET_KEEP[f] then
+        unknown[#unknown + 1] = f
+      end
+    end
+
+    -- 3. Boot settings: startup must run, and never from a disk
+    local setPath = fs.combine(mount, ".settings")
+    local s = dev.readTable(setPath)
+    if type(s) == "table" then
+      local changed = false
+      if s["shell.allow_startup"] == false then
+        found[#found + 1] = "startup switched off"
+        s["shell.allow_startup"], changed = nil, true
+      end
+      if s["shell.allow_disk_startup"] ~= false then s["shell.allow_disk_startup"], changed = false, true end
+      if changed then dev.writeTable(setPath, s) end
+    elseif fs.exists(setPath) then
+      fs.delete(setPath); found[#found + 1] = "broken settings removed"
+    end
+
+    -- 4. Fresh programs and startup file (an old version just gets updated)
+    local problem = copyFiles(mount, POCKET_FILES)
+    if problem then return name, problem end
+
+    if #unknown > 0 then
+      secEvent("info", "Pocket '" .. name .. "' has other files: "
+        .. dev.fit(table.concat(unknown, ", "), 60))
+    end
+    if #found > 0 then
+      secEvent("alert", "Pocket '" .. name .. "' was tampered with (" .. table.concat(found, ", ")
+        .. ") - repaired. Its password may be known: pair it again with a new one.")
+      return name, "Pocket '" .. name .. "' was TAMPERED with - repaired, see Security log"
+    end
+    secEvent("info", "Pocket '" .. name .. "' checked in the drive: OK")
+    return name, "Pocket '" .. name .. "' checked: OK. Take it out and reboot it."
+  end
+
+  local function checkPocket()
     local drv = findDisk()
     if not drv then return "Put the pocket computer into the disk drive" end
-    local mount = drv.getMountPath()
-    if not fs.exists(fs.combine(mount, POCKET_KEY)) then
-      return "That is not a paired pocket - pair it with + Pair device"
-    end
-    local problem = copyFiles(mount, POCKET_FILES)
-    if problem then return problem end
-    return "Pocket updated. Take it out and reboot it."
+    local _, status = repairPocket(drv.getMountPath())
+    return status
   end
 
   -- Pocket: key wrapped with the pocket password, plus the programs.
@@ -1222,7 +1308,7 @@ local function main()
             ui.status = "Asked all menu boards and terminals"
           end },
           { "Update disk", function() ui.status = makeUpdateDisk() end },
-          { "Update pocket", function() ui.status = updatePocket() end },
+          { "Check pocket", function() ui.status = checkPocket() end },
           { "New keys (all)", function()
             if not ui.confirm("Give every device a new key") then return end
             local n = 0
@@ -1344,10 +1430,24 @@ local function main()
     ui.run()
   end
 
+  -- A paired pocket put into the drive is checked and repaired right away
+  -- (a new one, without a key, is left alone for pairing)
+  local function diskLoop()
+    while true do
+      local _, side = os.pullEvent("disk")
+      local mount = disk.getMountPath(side)
+      if mount and fs.exists(fs.combine(mount, POCKET_KEY)) then
+        local ok, name, status = pcall(repairPocket, mount)
+        ui.status = ok and status or ("Pocket check failed: " .. tostring(name))
+        os.queueEvent("mc_redraw")
+      end
+    end
+  end
+
   openModem()
   if modemName then sendHelloRequests() end
   secEvent("info", "Controller started")
-  parallel.waitForAny(netLoop, uiLoop)
+  parallel.waitForAny(netLoop, uiLoop, diskLoop)
   flushSecLog(true)
   return "quit"
 end

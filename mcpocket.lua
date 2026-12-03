@@ -57,6 +57,29 @@ if not okUpd then
   upd = nil
 end
 
+-- Boot protection. Only startup.lua (mcboot.lua) may start anything: other
+-- startup entries (a "startup" folder or file) are removed, and the
+-- startup file's hash goes to the controller with every hello, which sends
+-- its own copy back when they differ. This cannot stop someone who rewrites
+-- the files with the pocket in a disk drive, but it undoes it at the next
+-- start or connection, and the controller logs it.
+local bootFixed = {}     -- what was removed this start (told to the controller)
+for _, f in ipairs(fs.list("")) do
+  if f ~= "startup.lua" and f:match("^startup") and not fs.isReadOnly(f) then
+    if pcall(fs.delete, f) then bootFixed[#bootFixed + 1] = f end
+  end
+end
+
+local function fileHash(path)
+  if not fs.exists(path) or fs.isDir(path) then return "missing" end
+  local f = fs.open(path, "rb")
+  if not f then return "missing" end
+  local data = f.readAll()
+  f.close()
+  return sec.toHex(sec.sha256(data or ""))
+end
+local bootHash = fileHash("startup.lua")
+
 local pair = dev.readTable(KEY_FILE)
 if type(pair) ~= "table" or type(pair.name) ~= "string"
     or type(pair.controllerId) ~= "number" or type(pair.wrapped) ~= "table" then
@@ -123,7 +146,8 @@ if upd then
 end
 
 local function sendHello()
-  send({ type = "hello", ver = updater and updater.version, bad = updater and updater.bad })
+  send({ type = "hello", ver = updater and updater.version, bad = updater and updater.bad,
+    boot = bootHash, fixed = #bootFixed > 0 and bootFixed or nil })
 end
 
 local ui                 -- set further down
@@ -209,6 +233,21 @@ local function netLoop()
         elseif msg.type == "snapshot" and type(msg.db) == "table" then
           snap, lastSnap = msg, os.epoch("utc")
           rememberPerms(msg.perms)
+          bootFixed = {}   -- the controller has had our hello
+        elseif msg.type == "boot_fix" and type(msg.data) == "string" and #msg.data < 16384
+            and load(msg.data, "=startup", "t", {}) then
+          -- The controller's own startup file (signed by it): put it back
+          local tmp = "startup.lua.tmp"
+          local f = fs.open(tmp, "wb")
+          if f then
+            f.write(msg.data)
+            f.close()
+            if fs.exists("startup.lua") then fs.delete("startup.lua") end
+            fs.move(tmp, "startup.lua")
+            bootHash = fileHash("startup.lua")
+            if ui then ui.status = "Startup file restored by the controller" end
+            os.queueEvent("mc_redraw")
+          end
           noteNewOrders(msg.orders)
           os.queueEvent("mc_redraw")
         elseif msg.type == "result" and type(msg.req) == "number" and waiting[msg.req] then

@@ -19,7 +19,9 @@ if fs.exists(PENDING) then
     p.boots = (tonumber(p.boots) or 0) + 1
     if p.boots > 2 then
       for _, name in ipairs(type(p.files) == "table" and p.files or {}) do
-        if type(name) == "string" and fs.exists(name .. ".bak") then
+        -- Only program files: never startup.lua or this file
+        if type(name) == "string" and name:match("^mc%w+%.lua$") and name ~= "mcboot.lua"
+            and fs.exists(name .. ".bak") then
           if fs.exists(name) then fs.delete(name) end
           fs.move(name .. ".bak", name)
         end
