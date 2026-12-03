@@ -23,7 +23,11 @@
 --
 -- Security:
 --   * Admin password (PBKDF2 hash only), lock screen at start, on [Lock] and
---     after IDLE_LOCK seconds without input. Waits grow after wrong guesses.
+--     after IDLE_LOCK seconds without input. Waits grow after wrong guesses
+--     (kept across restarts). The hash never leaves this computer: devices
+--     stop only after "Allow stop" here.
+--   * A key used from a different computer is refused (copied key alert);
+--     floods of bad messages are ignored; replays after a restart refused.
 --   * Fails closed: Ctrl+T is ignored, booting from a disk is disabled, any
 --     fault (no modem, damaged data, crash) shows a locked screen or reboots;
 --     a shell only opens with the password (Setup -> Quit to shell).
@@ -52,6 +56,7 @@ local IDLE_LOCK      = 300     -- lock after this many seconds without input
 local ORDERS_FILE    = "mccontrol.orders" -- open orders, history, today's totals
 local MAX_OPEN       = 50      -- refuse new orders above this many open ones
 local ORDER_GAP      = 5       -- seconds between two orders from one terminal
+local TERMINAL_OPEN  = 5       -- open orders one terminal may have at once
 local HISTORY_SIZE   = 50      -- finished orders kept
 
 local PROGRAM_DIR = fs.getDir(shell.getRunningProgram())
@@ -198,7 +203,18 @@ local function main()
       end
     end
     table.insert(secLog, 1, { t = now, level = level, text = text, key = key, count = 1 })
-    while #secLog > SECLOG_SIZE do table.remove(secLog) end
+    -- Full: the oldest info entry goes first, then the oldest warning;
+    -- alerts only when nothing else is left (a flood can't wipe them)
+    while #secLog > SECLOG_SIZE do
+      local drop
+      for _, lvl in ipairs({ "info", "warn" }) do
+        for i = #secLog, 2, -1 do
+          if secLog[i].level == lvl then drop = i; break end
+        end
+        if drop then break end
+      end
+      table.remove(secLog, drop or #secLog)
+    end
     if level ~= "info" then secUnseen = secUnseen + 1 end
     secLogDirty = true
     flushSecLog(level ~= "info" and key == nil)
@@ -237,6 +253,8 @@ local function main()
     if f then bootData = f.readAll(); f.close() end
   end
   local bootHash = bootData and sec.toHex(sec.sha256(bootData)) or nil
+  -- Messages sealed before this start are refused (see handleDisplay)
+  local STARTED = os.epoch("utc")
   -- name -> version the device reported (false = program without updates),
   -- version it rolled back, { percent, time } of a running download
   local devVer, devBad, devProgress = {}, {}, {}
@@ -305,6 +323,14 @@ local function main()
     local prev = findByReq(source, o.req)
     if prev then return true, prev.no end  -- resent: same order
     if #orders.open >= MAX_OPEN then return false, "Too many open orders - please wait" end
+    -- One terminal (anyone standing at it) can't fill the whole queue
+    if minGap then
+      local mine = 0
+      for _, x in ipairs(orders.open) do
+        if x.terminal == source then mine = mine + 1 end
+      end
+      if mine >= TERMINAL_OPEN then return false, "Too many open orders here - please wait" end
+    end
     local now = os.epoch("utc")
     if minGap and lastOrderAt[source] and now - lastOrderAt[source] < minGap * 1000 then
       return false, "Please wait a moment"
@@ -409,7 +435,8 @@ local function main()
   -- the first message signed with the new one arrives.
   -------------------------------------------------------------------------
   local function rotateKey(entry, name, dir)
-    if not entry or not entry.key then return false end
+    -- A copied key: whoever has it could read the new one too
+    if not entry or not entry.key or entry.copiedBy then return false end
     if not entry.rekey then
       local newKey = sec.randomBytes(32)
       entry.rekey = { key = sec.toHex(newKey), offer = sec.rekeyOffer(sec.fromHex(entry.key), newKey) }
@@ -437,14 +464,12 @@ local function main()
     return msg2, why
   end
 
-  -- Displays use the admin password hash to protect Ctrl+T. It is only sent
-  -- when a device reported (in its hello) a different hash than ours, so it
-  -- is not on the air with every update.
-  local devAdmin = {}   -- name -> tag reported by the device (false = none)
+  -- The admin password hash never leaves the controller: devices are
+  -- allowed to stop by an "allow_stop" message (deviceScreen)
 
   local function forgetDevice(name)
     lastSeen[name], lastSeq[name], remoteSeen[name], remoteSeq[name] = nil, nil, nil, nil
-    devVer[name], devBad[name], devProgress[name], devAdmin[name] = nil, nil, nil, nil
+    devVer[name], devBad[name], devProgress[name] = nil, nil, nil
     lastOrderAt[name] = nil
   end
 
@@ -480,11 +505,6 @@ local function main()
     if menu.isStatusBoard(d) then msg.board = boardState(d)
     elseif menu.isKitchen(d) then msg.kitchen = kitchenState(d)
     else msg.menu = menu.resolve(db, d) end
-    local tag = dev.adminTag(sec, db.admin)
-    if devAdmin[name] ~= nil and devAdmin[name] ~= tag then
-      msg.admin = db.admin
-      devAdmin[name] = tag      -- assume it arrives; the next hello tells
-    end
     sendSigned(d, name, "c2d", msg)
   end
 
@@ -634,27 +654,60 @@ local function main()
     end
   end
 
+  -- A device stays on the computer it first spoke from. Pairing again
+  -- clears that, so a correctly signed message from another computer means
+  -- someone has a copy of the key: refused, and never sent anything (a new
+  -- key over the air would reach the copy too).
+  local function pinned(entry, name, id, what)
+    if entry.id == nil then
+      entry.id, entry.copiedBy = id, nil
+      save()
+      return true
+    end
+    if entry.id == id then return true end
+    if entry.copiedBy ~= id then
+      entry.copiedBy = id
+      save()
+    end
+    secEvent("alert", what .. " '" .. name .. "': its key was used from computer #" .. id
+      .. " (it runs on #" .. entry.id .. "). Someone has a copy - "
+      .. (what == "Pocket" and "pair it again with a new password." or "make a New disk for it."),
+      "copy|" .. name .. "|" .. id)
+    return false
+  end
+
+  -- Hello: the startup file (mcboot.lua) and what the device cleaned up
+  -- when it started (devices from before this send neither)
+  local function checkBoot(entry, name, dir, msg, what)
+    if type(msg.boot) == "string" and bootHash and msg.boot ~= bootHash then
+      secEvent("warn", what .. " '" .. name .. "': startup file differed (changed, or an older"
+        .. " install) - restored", "boot|" .. name)
+      sendSigned(entry, name, dir, { type = "boot_fix", data = bootData })
+    end
+    if type(msg.fixed) == "table" and #msg.fixed > 0 then
+      local list = {}
+      for i = 1, math.min(#msg.fixed, 5) do list[i] = dev.fit(tostring(msg.fixed[i]), 20) end
+      secEvent("warn", what .. " '" .. name .. "' removed at start: " .. table.concat(list, ", "),
+        "fixed|" .. name)
+    end
+  end
+
   local function handleDisplay(id, env, d)
     -- display messages are tiny; terminal orders are bigger
     if #env.body > (menu.isTerminal(d) and 4096 or 1024) then return false, false, "too large" end
-    local msg, why = openMessage(d, env, "d2c", lastSeq[env.name])
+    -- Nothing sealed before the controller started (replays after a restart)
+    local msg, why = openMessage(d, env, "d2c", lastSeq[env.name] or STARTED)
     if not msg then return false, false, why end
     local name = env.name
+    if not pinned(d, name, id, "Device") then return true, false end   -- logged as alert
     lastSeq[name] = msg.seq
     local wasOnline = isOnline(name)
-    if d.id ~= id then
-      -- A known device on another computer: moved, replaced, or a copy of its key
-      if d.id then
-        secEvent("warn", "'" .. name .. "' now sends from computer #" .. id .. " (was #" .. d.id .. ")")
-      end
-      d.id = id; save()
-    end
     lastSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
-      devAdmin[name] = type(msg.adminTag) == "string" and msg.adminTag or false
       pushTo(name)
       updateHello(d, name, "c2d", d.kind or "display", msg)
       if d.rekey then rotateKey(d, name, "c2d") end   -- resend a pending new key
+      checkBoot(d, name, "c2d", msg, "Device")
     elseif msg.type == "update_get" then
       serveChunk(d, name, "c2d", d.kind or "display", msg)
       return true, true   -- no redraw for every chunk
@@ -681,34 +734,17 @@ local function main()
 
   local function handleRemote(id, env, r)
     if #env.body > 4096 then return false, false, "too large" end   -- actions are small
-    local msg, why = openMessage(r, env, "p2c", remoteSeq[env.name])
+    local msg, why = openMessage(r, env, "p2c", remoteSeq[env.name] or STARTED)
     if not msg then return false, false, why end
     local name = env.name
+    if not pinned(r, name, id, "Pocket") then return true, false end   -- logged as alert
     remoteSeq[name] = msg.seq
-    if r.id ~= id then
-      if r.id then
-        secEvent("warn", "Pocket '" .. name .. "' now sends from computer #" .. id .. " (was #" .. r.id .. ")")
-      end
-      r.id = id; save()
-    end
     remoteSeen[name] = os.epoch("utc")
     if msg.type == "hello" then
       sendSnapshot(name)
       updateHello(r, name, "c2p", "pocket", msg)
       if r.rekey then rotateKey(r, name, "c2p") end
-      -- Startup file check (pockets from before this send no hash)
-      if type(msg.boot) == "string" and bootHash and msg.boot ~= bootHash then
-        secEvent("warn", "Pocket '" .. name .. "': startup file differed (changed, or an older"
-          .. " install) - restored", "boot|" .. name)
-        sendSigned(r, name, "c2p", { type = "boot_fix", data = bootData })
-      end
-      -- What the pocket cleaned up by itself when it started
-      if type(msg.fixed) == "table" and #msg.fixed > 0 then
-        local list = {}
-        for i = 1, math.min(#msg.fixed, 5) do list[i] = dev.fit(tostring(msg.fixed[i]), 20) end
-        secEvent("warn", "Pocket '" .. name .. "' removed at start: " .. table.concat(list, ", "),
-          "fixed|" .. name)
-      end
+      checkBoot(r, name, "c2p", msg, "Pocket")
     elseif msg.type == "update_get" then
       serveChunk(r, name, "c2p", "pocket", msg)
       return true, true
@@ -734,6 +770,44 @@ local function main()
 
   local secLogTimer          -- saves merged log entries now and then
 
+  -- Flood protection. Rednet sender ids can be faked, so this only stops
+  -- floods of *rejected* messages: a sender with more than FLOOD_MAX of
+  -- them within 2 s is ignored for 10 s (checking signatures costs time).
+  -- Valid messages never count.
+  local FLOOD_MAX = 10
+  local flood = {}           -- id -> { start, n, until }
+  local rejWindow = { start = 0, n = 0 }   -- rejected messages this minute
+  local function floodBlocked(id, env)
+    local f = flood[id]
+    if not (f ~= nil and f["until"] ~= nil and os.epoch("utc") < f["until"]) then return false end
+    -- Someone faking the id of a real device must not shut that device out:
+    -- its own name from its own computer still gets checked
+    local n = type(env) == "table" and type(env.name) == "string" and env.name
+    local e = n and (db.displays[n] or db.remotes[n])
+    return not (e and e.id == id)
+  end
+  local function noteRejected(id)
+    local now = os.epoch("utc")
+    local f = flood[id]
+    if not f or now - f.start > 2000 then
+      f = { start = now, n = 0 }
+      flood[id] = f
+    end
+    f.n = f.n + 1
+    if f.n > FLOOD_MAX then
+      f["until"], f.start, f.n = now + 10000, now, 0
+      secEvent("warn", "Computer #" .. tostring(id) .. " sent a flood of bad messages - ignored for"
+        .. " 10 s at a time", "flood|" .. tostring(id))
+    end
+    -- Old entries go, so a flood of fake ids can't fill the memory
+    local count = 0
+    for k, v in pairs(flood) do
+      if now - v.start > 20000 and not (v["until"] and now < v["until"]) then flood[k] = nil
+      else count = count + 1 end
+    end
+    if count > 500 then flood = {} end
+  end
+
   local function netLoop()
     secLogTimer = os.startTimer(10)
     while true do
@@ -749,7 +823,7 @@ local function main()
         os.queueEvent("mc_redraw")
       else
         local ev, a, env, proto = os.pullEvent()
-        if ev == "rednet_message" and proto == PROTOCOL then
+        if ev == "rednet_message" and proto == PROTOCOL and not floodBlocked(a, env) then
           local ok, quiet, why = false, false, "malformed"
           local claimed = type(env) == "table" and type(env.name) == "string" and env.name or nil
           if claimed and type(env.body) == "string" then
@@ -763,11 +837,21 @@ local function main()
             end
           end
           if not ok then
-            -- Merged per sender, name and reason (see secEvent)
+            -- Merged per sender and reason, whatever name it claims (see
+            -- secEvent); too many in a short time blocks that sender
             local who = claimed and ("'" .. dev.fit(claimed, 20) .. "'") or "?"
-            secEvent("warn", "Rejected message from computer #" .. tostring(a) .. " as " .. who
-              .. ": " .. tostring(why or "refused"),
-              "rej|" .. tostring(a) .. "|" .. tostring(claimed) .. "|" .. tostring(why))
+            local now = os.epoch("utc")
+            if now - rejWindow.start > 60000 then rejWindow.start, rejWindow.n = now, 0 end
+            rejWindow.n = rejWindow.n + 1
+            if rejWindow.n > 20 then
+              -- Many different senders (faked ids): one line for all of them
+              secEvent("warn", "Flood of rejected messages from changing computer ids", "rej|flood")
+            else
+              secEvent("warn", "Rejected message from computer #" .. tostring(a) .. " as " .. who
+                .. ": " .. tostring(why or "refused"),
+                "rej|" .. tostring(a) .. "|" .. tostring(why))
+            end
+            noteRejected(a)
           end
           if not quiet then os.queueEvent("mc_redraw") end
         elseif ev == "timer" and a == secLogTimer then
@@ -854,13 +938,13 @@ local function main()
     local f = fs.open(fs.combine(mount, DISPLAY_KEY), "w")
     if not f then return "Could not write to the disk" end
     f.write(textutils.serialize({
-      name = name, key = key, controllerId = os.getComputerID(), admin = db.admin,
+      name = name, key = key, controllerId = os.getComputerID(),   -- no password hash
     }))
     f.close()
     pcall(drv.setDiskLabel, "Pairing: " .. name)
 
     local d = existing or menu.newDisplay(db, kind)
-    d.key, d.id, d.rekey = key, nil, nil   -- the old key (if any) stops working now
+    d.key, d.id, d.rekey, d.copiedBy = key, nil, nil, nil   -- the old key (if any) stops working now
     db.displays[name] = d
     forgetDevice(name)
     save()
@@ -878,36 +962,12 @@ local function main()
     { "mcboot.lua", "startup.lua" },
   }
 
-  -- One-time step for devices paired before automatic updates existed:
-  -- a floppy with all device programs and the installer, but no key.
-  -- On a paired display/terminal: Ctrl+T, password, `disk/startup`.
-  local function makeUpdateDisk()
-    local drv = findDisk()
-    if not drv then return "Put a floppy into a disk drive attached here" end
-    local mount = drv.getMountPath()
-    local key = fs.combine(mount, DISPLAY_KEY)
-    if fs.exists(key) then fs.delete(key) end   -- never an unused key lying around
-    local problem = copyFiles(mount, {
-      { "mcdisplay.lua", "mcdisplay.lua" },
-      { "mcterminal.lua", "mcterminal.lua" },
-      { "mcstatus.lua", "mcstatus.lua" },
-      { "mckitchen.lua", "mckitchen.lua" },
-      { "mcsecure.lua", "mcsecure.lua" },
-      { "mcdevice.lua", "mcdevice.lua" },
-      { "mcupdate.lua", "mcupdate.lua" },
-      { "mcboot.lua", "mcboot.lua" },
-      { "mcdisk.lua", "startup.lua" },
-    })
-    if problem then return problem end
-    pcall(drv.setDiskLabel, "McDisplay update")
-    return "Update disk ready: on a device press Ctrl+T, enter the password, type disk/startup"
-  end
-
   -- Check a paired pocket in the drive and put it back the way the
   -- controller set it up: its startup file and programs, nothing else that
   -- runs at boot, boot settings as they should be. Its key stays.
   -- Runs by itself when a pocket goes into the drive (diskLoop).
   local POCKET_KEEP = { [POCKET_KEY] = true, ["mcpocket.perms"] = true, [".settings"] = true,
+    ["mcupdate.hashes"] = true,
     ["mcupdate.bad"] = true }
   for _, f in ipairs(POCKET_FILES) do POCKET_KEEP[f[2]] = true end
 
@@ -1053,7 +1113,7 @@ local function main()
     while true do
       ui.blankScreen(title, {
         "Choose the admin password (at least 6 characters).",
-        "It protects this computer and stopping displays.",
+        "It protects this computer. It never leaves it.",
         "", note,
       })
       local a = ui.prompt("New password", "", "*")
@@ -1071,10 +1131,29 @@ local function main()
     end
   end
 
-  local failDelay = 2
+  -- Wrong passwords: the wait doubles (2 s .. 60 s) and is kept in a file,
+  -- so restarting the controller (anyone can, from a computer next to it)
+  -- does not reset it
+  local FAIL_FILE = "mccontrol.fail"
+  local function failState()
+    local f = readTable(FAIL_FILE)
+    return type(f) == "table" and tonumber(f.n) or 0, type(f) == "table" and tonumber(f.t) or 0
+  end
+  local function failWait()
+    local n, t = failState()
+    if n <= 0 then return 0 end
+    local wait = math.min(60, 2 ^ n) - (os.epoch("utc") - t) / 1000
+    return math.max(0, math.ceil(wait))
+  end
+
   local function unlock()
     local note = ""
     while true do
+      local wait = failWait()
+      if wait > 0 then
+        ui.busy("Wrong password before. Wait " .. wait .. " s.")
+        sleep(wait)
+      end
       ui.blankScreen("McDisplay Control - Locked", {
         "Enter the admin password to unlock.",
         "Displays and pockets keep working while locked.",
@@ -1087,15 +1166,19 @@ local function main()
       local pw = ui.prompt("Password", "", "*")
       ui.busy("Checking...")
       if sec.checkPassword(db.admin, pw) then
-        failDelay = 2
+        if fs.exists(FAIL_FILE) then fs.delete(FAIL_FILE) end
         secEvent("info", "Controller unlocked")
+        -- Stored with fewer rounds than now (older version): hash it again
+        if (tonumber(db.admin.iter) or 0) < sec.PBKDF2_ITERATIONS then
+          ui.busy("Strengthening the password hash...")
+          setAdmin(sec.newPassword(pw))
+        end
         return
       end
+      local n = failState()
+      writeTable(FAIL_FILE, { n = n + 1, t = os.epoch("utc") })
       secEvent("warn", "Wrong admin password at the controller", "badpw")
-      note = "Wrong password. Wait " .. failDelay .. " s."
-      ui.busy(note)
-      sleep(failDelay)
-      failDelay = math.min(60, failDelay * 2)
+      note = "Wrong password."
     end
   end
 
@@ -1107,7 +1190,7 @@ local function main()
     local v, p = devVer[name], devProgress[name]
     if not r then return "release incomplete", colors.red end
     if v == nil then return online and "waiting for hello" or "offline", colors.gray end
-    if v == false then return "needs update disk", colors.orange end
+    if v == false then return "too old - use New disk", colors.orange end
     if v == r.ver then return "up to date", colors.green end
     if devBad[name] == r.ver then return "failed (rolled back)", colors.red end
     if p and os.epoch("utc") - p.at < 15000 then return "updating " .. p.pct .. "%", colors.yellow end
@@ -1188,6 +1271,8 @@ local function main()
       local s, c = updateStatus(name, kind)
       local keyS, keyC
       if not entry.key then keyS, keyC = "none (not paired)", colors.red
+      elseif entry.copiedBy then
+        keyS, keyC = "COPIED (used by computer #" .. entry.copiedBy .. ")", colors.red
       elseif entry.rekey then
         keyS, keyC = online and "new key being sent" or "new key waits until online", colors.yellow
       else keyS, keyC = "active", colors.green end
@@ -1201,10 +1286,21 @@ local function main()
         row("Program:", s, c),
         row("Key:", keyS, keyC),
         { text = "" },
-        { text = "New key: rotates the key over the air.", fg = colors.lightGray },
-        { text = isPocket and "Revoke: the pocket stops working at once."
-            or "New disk: pairs it again with a floppy disk.", fg = colors.lightGray },
       }
+      if entry.copiedBy then
+        rows[#rows + 1] = { text = "Someone has a copy of this key. A new key over the air",
+          fg = colors.red }
+        rows[#rows + 1] = { text = isPocket and "would reach them too: Revoke, then pair it again."
+          or "would reach them too: use New disk.", fg = colors.red }
+      else
+        rows[#rows + 1] = { text = "New key: rotates the key over the air.", fg = colors.lightGray }
+      end
+      rows[#rows + 1] = { text = isPocket and "Revoke: the pocket stops working at once."
+        or "New disk: pairs it again with a floppy disk.", fg = colors.lightGray }
+      if not isPocket then
+        rows[#rows + 1] = { text = "Allow stop: Ctrl+T works on it for 2 minutes.",
+          fg = colors.lightGray }
+      end
 
       -- Pockets: permissions, switched on the fly (the pocket gets them with
       -- its next snapshot, sent right away)
@@ -1240,11 +1336,19 @@ local function main()
       end
 
       local toolbar = { { "< Back", ui.popScreen } }
-      if entry.key then
+      if entry.key and not entry.copiedBy then
         toolbar[#toolbar + 1] = { "New key", function()
           rotateKey(entry, name, dir)
           ui.status = "New key for '" .. name .. "' sent"
         end, colors.orange }
+      end
+      if not isPocket and entry.key then
+        toolbar[#toolbar + 1] = { "Allow stop", function()
+          if not online then ui.status = "'" .. name .. "' is offline"; return end
+          sendSigned(entry, name, "c2d", { type = "allow_stop", seconds = 120 })
+          secEvent("info", "Stopping allowed on '" .. name .. "' for 2 minutes")
+          ui.status = "Ctrl+T works on '" .. name .. "' for 2 minutes"
+        end }
       end
       if isPocket then
         toolbar[#toolbar + 1] = { "Revoke", function()
@@ -1307,7 +1411,6 @@ local function main()
             sendHelloRequests()
             ui.status = "Asked all menu boards and terminals"
           end },
-          { "Update disk", function() ui.status = makeUpdateDisk() end },
           { "Check pocket", function() ui.status = checkPocket() end },
           { "New keys (all)", function()
             if not ui.confirm("Give every device a new key") then return end
@@ -1405,7 +1508,6 @@ local function main()
           local admin = askNewPassword("Change admin password", true)
           if not admin then u.status = "Not changed"; return end
           setAdmin(admin)
-          pushAll()               -- displays get the new hash for Ctrl+T
           secEvent("warn", "Admin password changed")
           u.status = "Password changed"
         end },

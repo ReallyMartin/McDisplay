@@ -110,12 +110,43 @@ end
 ---------------------------------------------------------------------------
 -- Device side
 ---------------------------------------------------------------------------
+-- Hashing ~100 KB of programs in Lua takes seconds, and they only change
+-- when an update is installed. So each file's hash is kept with its size
+-- and modification time, and only files that changed are hashed again.
+M.HASHES = "mcupdate.hashes"
+
+local function attributes(path)
+  local ok, a = pcall(fs.attributes, path)
+  if ok and type(a) == "table" and type(a.size) == "number" and type(a.modified) == "number" then
+    return a
+  end
+end
+
 function M.localVersion(sec, kind, dir)
+  local cachePath = fs.combine(dir, M.HASHES)
+  local cache = textutils.unserialize(readFile(cachePath) or "")
+  if type(cache) ~= "table" then cache = {} end
+  local changed = false
   local files = {}
   for _, name in ipairs(M.KINDS[kind]) do
-    local data = readFile(fs.combine(dir, name))
-    files[#files + 1] = { name = name, hash = data and sec.toHex(sec.sha256(data)) or "missing" }
+    local path = fs.combine(dir, name)
+    local a = fs.exists(path) and attributes(path)
+    local c = cache[name]
+    local hash
+    if a and type(c) == "table" and c.size == a.size and c.modified == a.modified
+        and type(c.hash) == "string" then
+      hash = c.hash
+    else
+      local data = readFile(path)
+      hash = data and sec.toHex(sec.sha256(data)) or "missing"
+      if a then
+        cache[name] = { size = a.size, modified = a.modified, hash = hash }
+        changed = true
+      end
+    end
+    files[#files + 1] = { name = name, hash = hash }
   end
+  if changed then pcall(writeFile, cachePath, textutils.serialize(cache)) end
   return versionOf(sec, files)
 end
 

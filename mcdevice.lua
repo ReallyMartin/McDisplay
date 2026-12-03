@@ -92,8 +92,14 @@ function M.roundCents(x) return math.floor(x * 100 + 0.5) / 100 end
 -- Signed messages to and from the controller (see mcsecure.seal/open).
 -- o = { sec, key, name, peer, outDir, inDir, protocol }. `key` may be set
 -- later (pockets only hold it while unlocked).
+-- Bigger messages are dropped before the (expensive) signature check
+-- (a full menu and order list stay well below this)
+M.MAX_BODY = 196608
+
 function M.channel(o)
-  local c = { key = o.key, lastSeq = 0 }
+  -- Nothing sealed before this program started is accepted: messages
+  -- recorded earlier can't be replayed after a (forced) restart
+  local c = { key = o.key, lastSeq = os.epoch("utc") }
   function c.send(msg)
     if not c.key or not rednet.isOpen() then return false end
     rednet.send(o.peer, o.sec.seal(c.key, o.name, o.outDir, msg), o.protocol)
@@ -102,7 +108,8 @@ function M.channel(o)
   -- A rednet_message (sender, env, protocol) -> the opened message or nil
   function c.receive(sender, env, protocol)
     if not c.key or protocol ~= o.protocol or sender ~= o.peer
-        or type(env) ~= "table" or env.name ~= o.name then
+        or type(env) ~= "table" or env.name ~= o.name
+        or type(env.body) ~= "string" or #env.body > M.MAX_BODY then
       return nil
     end
     local msg = o.sec.open(c.key, env, o.inDir, c.lastSeq)
@@ -143,7 +150,14 @@ end
 
 function M.loadPairing(sec, file)
   local d = M.readTable(file)
-  if M.validPairing(sec, d) then return d end
+  if not M.validPairing(sec, d) then return nil end
+  -- Older versions kept the admin password hash here: it must not stay on
+  -- a device (anyone who gets the file could try to crack it)
+  if d.admin ~= nil then
+    d.admin = nil
+    M.writeTable(file, d)
+  end
+  return d
 end
 
 -- Take the key from a pairing disk in any attached drive and delete it from
@@ -168,45 +182,99 @@ function M.importPairingDisk(sec, file)
   end
 end
 
--- Short tag of the admin password hash, so a device can tell the controller
--- which hash it has without the controller resending the hash itself
-function M.adminTag(sec, admin)
-  if type(admin) ~= "table" or type(admin.hash) ~= "string" then return nil end
-  return sec.toHex(sec.sha256(admin.hash)):sub(1, 16)
+---------------------------------------------------------------------------
+-- Ctrl+T on displays, terminals, status boards and kitchens. No password
+-- is kept on a device: the controller allows stopping for a short time
+-- (Devices & pairing > device > Allow stop), with a signed message.
+---------------------------------------------------------------------------
+local stopUntil = 0
+M.note = nil           -- last thing handleControl did, for the status text
+
+function M.allowStop(paired)
+  if not paired then return true end       -- unpaired: holds no secrets
+  if os.epoch("utc") < stopUntil then return true end
+  print()
+  printError("Stopping needs permission from the controller:")
+  print("Devices & pairing > this device > Allow stop.")
+  sleep(3)
+  return false
 end
 
 ---------------------------------------------------------------------------
--- Ctrl+T on displays and terminals: stopping needs the admin password.
--- Waits grow after wrong guesses.
+-- Boot protection: only startup.lua (mcboot.lua) may start anything.
+-- guardBoot() removes other startup entries ("startup" file or folder,
+-- which the shell would run as well or instead); hellos carry bootHash()
+-- and takeBootFixed(); the controller sends "boot_fix" with its own copy
+-- of mcboot.lua when the hash differs.
 ---------------------------------------------------------------------------
-local failDelay = 2
+local bootFixed = {}
 
-function M.allowStop(sec, admin)
-  if not admin then return true end
-  print()
-  write("Admin password: ")
-  local pw = read("*")
-  print("Checking...")
-  if sec.checkPassword(admin, pw) then
-    failDelay = 2
+function M.guardBoot()
+  for _, f in ipairs(fs.list("")) do
+    if f ~= "startup.lua" and f:match("^startup") and not fs.isReadOnly(f) then
+      if pcall(fs.delete, f) then bootFixed[#bootFixed + 1] = f end
+    end
+  end
+end
+
+-- What guardBoot removed (once: the next call returns nil)
+function M.takeBootFixed()
+  if #bootFixed == 0 then return nil end
+  local t = bootFixed
+  bootFixed = {}
+  return t
+end
+
+function M.bootHash(sec)
+  if not fs.exists("startup.lua") or fs.isDir("startup.lua") then return "missing" end
+  local f = fs.open("startup.lua", "rb")
+  if not f then return "missing" end
+  local data = f.readAll() or ""
+  f.close()
+  return sec.toHex(sec.sha256(data))
+end
+
+-- Controller messages that are the same for every device kind: allowed
+-- stop and the startup file. Returns true when the message was one.
+function M.handleControl(sec, msg)
+  if msg.type == "allow_stop" then
+    local s = tonumber(msg.seconds)
+    if not s or s <= 0 or s > 600 then return false end
+    stopUntil = os.epoch("utc") + s * 1000
+    M.note = "Stopping allowed for " .. math.floor(s) .. " s: press Ctrl+T."
+    return true
+  elseif msg.type == "boot_fix" then
+    local data = msg.data
+    if type(data) ~= "string" or #data > 16384 or not load(data, "=startup", "t", {}) then
+      return false
+    end
+    local f = fs.open("startup.lua.tmp", "wb")
+    if not f then return false end
+    f.write(data)
+    f.close()
+    if fs.exists("startup.lua") then fs.delete("startup.lua") end
+    fs.move("startup.lua.tmp", "startup.lua")
+    M.note = "Startup file restored by the controller."
     return true
   end
-  print("Wrong password. Wait " .. failDelay .. " s.")
-  sleep(failDelay)
-  failDelay = math.min(60, failDelay * 2)
   return false
 end
 
 -- Wait until check() returns nil (no problem). show(problem) draws the
--- waiting screen. Returns false when the user stopped (with the password).
--- Note: other events are lost meanwhile; restart timers afterwards.
-function M.waitUntil(check, show, sec, admin)
+-- waiting screen. Returns false when the user stopped (allowed by the
+-- controller). `link` lets an "allow_stop" through meanwhile; other
+-- events are lost: restart timers afterwards.
+function M.waitUntil(check, show, paired, link)
   while true do
     local problem = check()
     if not problem then return true end
     show(problem)
-    local ev = os.pullEventRaw()
-    if ev == "terminate" and M.allowStop(sec, admin) then return false end
+    local ev, a, b, c = os.pullEventRaw()
+    if ev == "terminate" and M.allowStop(paired) then return false end
+    if ev == "rednet_message" and link then
+      local msg = link.receive(a, b, c)
+      if msg and M.handleControl(nil, msg) and M.note then print(M.note) end
+    end
   end
 end
 

@@ -22,8 +22,8 @@
 -- Security (needs `mcsecure.lua` and `mcdevice.lua` next to this file): the display is paired
 -- with the controller by a floppy disk holding its own key ("Devices & pairing" on the
 -- controller, then put the disk into a drive attached to this computer). Only
--- messages signed with that key are accepted. Ctrl+T asks for the admin
--- password, and booting from a disk is disabled.
+-- messages signed with that key are accepted. Ctrl+T only works
+-- after "Allow stop" on the controller, and booting from a disk is disabled.
 --
 -- Each section becomes a column. Each item has a `name`, a `price` and an
 -- optional `tag` (a small badge such as "NEW").
@@ -68,8 +68,8 @@ local C_MUTED  = colors.lightGray
 local C_TEXT   = colors.white
 
 ---------------------------------------------------------------------------
--- Protection first: Ctrl+T must not drop to a shell (it asks for the admin
--- password instead), and the computer must not boot from a disk next to it.
+-- Protection first: Ctrl+T must not drop to a shell (the controller must
+-- allow it first), and the computer must not boot from a disk next to it.
 -- A paired display never ends in a shell on a fault: it shows the problem
 -- and waits or restarts.
 ---------------------------------------------------------------------------
@@ -99,6 +99,8 @@ end
 
 local okDev, dev = pcall(dofile, fs.combine(DIR, "mcdevice.lua"))
 if not okDev then fail("mcdevice.lua missing or broken: " .. tostring(dev)) end
+-- Only startup.lua may start anything (see mcdevice.guardBoot)
+if dev.guardBoot then dev.guardBoot() end
 local okSec, sec = pcall(dofile, fs.combine(DIR, "mcsecure.lua"))
 if not okSec then fail("Security module missing or broken: " .. tostring(sec)) end
 
@@ -131,7 +133,7 @@ local function findMonitor()
 end
 
 -- Pairing data written by the controller onto a floppy:
--- { name, key (hex), controllerId, admin = password hash }
+-- { name, key (hex), controllerId }
 local PAIR
 local NAME, CONTROLLER   -- display name, controller computer ID
 local link               -- signed channel to the controller (mcdevice.channel)
@@ -926,7 +928,7 @@ local function sendHello()
   link.send({
     type = "hello",
     ver = updater and updater.version, bad = updater and updater.bad,
-    adminTag = dev.adminTag(sec, PAIR.admin),
+    boot = dev.bootHash(sec), fixed = dev.takeBootFixed(),
   })
 end
 
@@ -950,10 +952,10 @@ local function printStatus()
   end
   if not modemName then printError("No ender/wireless modem attached - offline.") end
   print("Redstone on '" .. CONFIG.closedSide .. "' shows the closed screen.")
-  print("Ctrl+T asks for the admin password to stop.")
+  print("Ctrl+T: first Allow stop on the controller (Devices).")
 end
 
-local function allowStop() return dev.allowStop(sec, PAIR and PAIR.admin) end
+local function allowStop() return dev.allowStop(PAIR ~= nil) end
 
 -- Wait until a usable monitor is attached. Unpaired displays just stop.
 -- Returns false when the user stopped the program (with the password).
@@ -963,7 +965,7 @@ local function waitForMonitor()
     printStatus()
     printError(problem)
     print("Waiting for it to be attached...")
-  end, sec, PAIR and PAIR.admin)
+  end, PAIR ~= nil, link)
 end
 
 local function run()
@@ -1054,12 +1056,6 @@ local function run()
       elseif updater and updater.handle(msg) then
         if updater.state == "ready" then applyUpdate() end
       elseif msg.type == "state" then
-        -- The admin password hash (for Ctrl+T) only comes when it changed
-        local admin = msg.admin
-        if type(admin) == "table" and (not PAIR.admin or PAIR.admin.hash ~= admin.hash) then
-          PAIR.admin = admin
-          dev.writeTable(KEY_FILE, PAIR)
-        end
         if setMenu(msg.menu) then
           saveCache()
           render(true)
@@ -1067,6 +1063,10 @@ local function run()
       elseif msg.type == "rekey" then
         -- New key from the controller (key rotation)
         if dev.acceptRekey(sec, link, PAIR, KEY_FILE, msg) then printStatus() end
+      elseif dev.handleControl(sec, msg) then
+        -- Allowed stop, or the startup file put back
+        printStatus()
+        if dev.note then print(dev.note) end
       elseif msg.type == "hello_request" then
         sendHello()
       end
@@ -1086,6 +1086,8 @@ end
 -- Everything runs inside pcall: a paired display restarts on any error
 -- instead of ending in an unlocked shell
 local ok, err = pcall(run)
+-- A stop the controller allowed: mcboot.lua lets the shell open
+if ok then _G.mcStopAllowed = true end
 if not ok then fail("mcdisplay crashed: " .. tostring(err)) end
 os.pullEvent = oldPullEvent
 printStatus()

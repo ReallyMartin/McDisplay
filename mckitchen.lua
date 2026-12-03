@@ -10,8 +10,8 @@
 --
 -- Security (needs `mcsecure.lua` and `mcdevice.lua`): paired with the
 -- controller by a floppy disk ("Devices & pairing" on the controller). Every
--- message is signed with this display's own key. Ctrl+T asks for the admin
--- password, and booting from a disk is disabled.
+-- message is signed with this display's own key. Ctrl+T only works
+-- after "Allow stop" on the controller, and booting from a disk is disabled.
 
 ---------------------------------------------------------------------------
 -- CONFIG
@@ -77,6 +77,8 @@ end
 
 local okDev, dev = pcall(dofile, fs.combine(DIR, "mcdevice.lua"))
 if not okDev then fail("mcdevice.lua missing or broken: " .. tostring(dev)) end
+-- Only startup.lua may start anything (see mcdevice.guardBoot)
+if dev.guardBoot then dev.guardBoot() end
 local okSec, sec = pcall(dofile, fs.combine(DIR, "mcsecure.lua"))
 if not okSec then fail("Security module missing or broken: " .. tostring(sec)) end
 
@@ -500,7 +502,7 @@ local function sendHello()
   send({
     type = "hello",
     ver = updater and updater.version, bad = updater and updater.bad,
-    adminTag = PAIR and dev.adminTag(sec, PAIR.admin),
+    boot = dev.bootHash(sec), fixed = dev.takeBootFixed(),
   })
 end
 
@@ -537,10 +539,10 @@ local function printStatus()
     print("computer and restart it.")
   end
   if not modemName then printError("No ender/wireless modem attached - offline.") end
-  print("Ctrl+T asks for the admin password to stop.")
+  print("Ctrl+T: first Allow stop on the controller (Devices).")
 end
 
-local function allowStop() return dev.allowStop(sec, PAIR and PAIR.admin) end
+local function allowStop() return dev.allowStop(PAIR ~= nil) end
 
 local function waitForMonitor()
   return dev.waitUntil(findMonitor, function(problem)
@@ -548,7 +550,7 @@ local function waitForMonitor()
     printStatus()
     printError(problem)
     print("Waiting for it to be attached...")
-  end, sec, PAIR and PAIR.admin)
+  end, PAIR ~= nil, link)
 end
 
 ---------------------------------------------------------------------------
@@ -632,11 +634,6 @@ local function run()
           updater.apply()
         end
       elseif msg.type == "state" then
-        local admin = msg.admin
-        if type(admin) == "table" and (not PAIR.admin or PAIR.admin.hash ~= admin.hash) then
-          PAIR.admin = admin
-          dev.writeTable(KEY_FILE, PAIR)
-        end
         local nos = setOrders(msg.kitchen)
         if nos and CLOSED then
           known = nil            -- reopening must not chime for old orders
@@ -657,6 +654,10 @@ local function run()
       elseif msg.type == "rekey" then
         -- New key from the controller (key rotation)
         if dev.acceptRekey(sec, link, PAIR, KEY_FILE, msg) then printStatus() end
+      elseif dev.handleControl(sec, msg) then
+        -- Allowed stop, or the startup file put back
+        printStatus()
+        if dev.note then print(dev.note) end
       elseif msg.type == "hello_request" then
         sendHello()
       end
@@ -700,6 +701,8 @@ local function run()
 end
 
 local ok, err = pcall(run)
+-- A stop the controller allowed: mcboot.lua lets the shell open
+if ok then _G.mcStopAllowed = true end
 if not ok then fail("mckitchen crashed: " .. tostring(err)) end
 os.pullEvent = oldPullEvent
 printStatus()

@@ -7,6 +7,11 @@
 --
 -- Kept tiny on purpose and never updated over the air.
 
+-- Ctrl+T must never reach the shell from here (given back after an
+-- allowed stop, at the end)
+local realPullEvent = os.pullEvent
+os.pullEvent = os.pullEventRaw
+
 local PENDING, BAD = "mcupdate.pending", "mcupdate.bad"
 
 if fs.exists(PENDING) then
@@ -50,3 +55,15 @@ elseif fs.exists("mcpocket.lua") then
 else
   shell.run("mcdisplay")
 end
+
+-- Only a stop the program allowed (the controller's "Allow stop", or the
+-- pocket password) may leave a shell. A program that crashed, failed to
+-- load or was changed must not: restart instead. Unpaired computers hold
+-- no secrets and are left alone.
+if not _G.mcStopAllowed and (fs.exists("mcdisplay.key") or fs.exists("mcpocket.key")) then
+  printError("The program ended unexpectedly. Restarting in 5 seconds...")
+  local t = os.startTimer(5)
+  repeat local ev, id = os.pullEventRaw("timer") until id == t
+  os.reboot()
+end
+os.pullEvent = realPullEvent

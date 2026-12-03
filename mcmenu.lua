@@ -169,6 +169,10 @@ local function getDisplay(db, name)
   return d
 end
 
+-- Limits that keep the database and every message to the devices small
+M.MAX_SECTIONS = 20
+M.MAX_ITEMS    = 40
+
 local A = {}
 M.actions = A
 
@@ -264,12 +268,19 @@ function A.setHidden(db, a)
   local d, err = getDisplay(db, a.name)
   if not d then return false, err end
   if type(a.iid) ~= "string" or type(a.hidden) ~= "boolean" then return false, "Bad value" end
+  local exists = false
+  for _, s in ipairs(db.sections) do
+    if M.findItem(s, a.iid) then exists = true; break end
+  end
+  -- Unhiding a removed item is fine; hiding needs a real one (no endless list)
+  if a.hidden and not exists then return false, "Item no longer exists" end
   d.hidden[a.iid] = a.hidden or nil
   return true, a.name
 end
 
 function A.addSection(db, a)
   if not isText(a.title, 40) then return false, "Bad title" end
+  if #db.sections >= M.MAX_SECTIONS then return false, "At most " .. M.MAX_SECTIONS .. " sections" end
   local s = { id = M.newId(db, "s"), title = a.title, items = {} }
   db.sections[#db.sections + 1] = s
   for _, d in pairs(db.displays) do
@@ -311,6 +322,7 @@ function A.addItem(db, a)
   if not s then return false, "Section no longer exists" end
   if not isText(a.name, 40) then return false, "Bad name" end
   if not isNumber(a.price, 0, 1e6) then return false, "Bad price" end
+  if #s.items >= M.MAX_ITEMS then return false, "At most " .. M.MAX_ITEMS .. " items per section" end
   s.items[#s.items + 1] = {
     id = M.newId(db, "i"), name = a.name, price = roundPrice(a.price), soldOut = false,
   }

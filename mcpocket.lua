@@ -360,5 +360,7 @@ end
 openModem()
 local ok, err = pcall(parallel.waitForAny, netLoop, uiLoop)
 link.key = nil
+-- Quit with the password: mcboot.lua lets the shell open (a crash restarts)
+if ok then _G.mcStopAllowed = true end
 stop(not ok and ("mcpocket crashed: " .. tostring(err)) or nil)
 if ok then print("Pocket remote stopped. Run 'mcpocket' to start it again.") end

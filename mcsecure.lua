@@ -22,7 +22,7 @@ local rrotate, rshift = bit32.rrotate, bit32.rshift
 local floor = math.floor
 local MOD = 4294967296
 
-M.PBKDF2_ITERATIONS = 1000   -- lower if unlocking is too slow in game
+M.PBKDF2_ITERATIONS = 3000   -- admin password (stays on the controller); lower if too slow
 
 local function yield()
   os.queueEvent("mcs_yield")
