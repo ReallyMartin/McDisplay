@@ -512,13 +512,19 @@ local function main()
     }
   end
 
-  local function sendSnapshot(name)
-    sendSigned(db.remotes[name], name, "c2p", snapshot())
+  -- Each pocket gets its own permissions with the snapshot (nil = everything)
+  local function sendSnapshot(name, snap)
+    local r = db.remotes[name]
+    if not r then return end
+    snap = snap or snapshot()
+    snap.perms = r.perms
+    sendSigned(r, name, "c2p", snap)
   end
 
   local function broadcastSnapshots()
+    local snap = snapshot()   -- built once, perms set per pocket
     for name in pairs(db.remotes) do
-      if remoteOnline(name) then sendSnapshot(name) end
+      if remoteOnline(name) then sendSnapshot(name, snap) end
     end
   end
 
@@ -685,7 +691,15 @@ local function main()
       serveChunk(r, name, "c2p", "pocket", msg)
       return true, true
     elseif msg.type == "action" then
-      local ok, err, info = applyAction(msg.action, msg.args, "Register " .. name)
+      local ok, err, info
+      if menu.allowed(r.perms, msg.action) then
+        ok, err, info = applyAction(msg.action, msg.args, "Register " .. name)
+      else
+        -- The pocket UI hides this, so a request here is worth a look
+        ok, err = false, "No permission"
+        secEvent("warn", "Pocket '" .. name .. "' tried '" .. dev.fit(tostring(msg.action), 24)
+          .. "' without permission", "perm|" .. name .. "|" .. tostring(msg.action))
+      end
       sendSigned(r, name, "c2p", { type = "result", req = msg.req, ok = ok, err = err, info = info })
       if not ok then sendSnapshot(name) end   -- success already broadcast one
     end
@@ -919,11 +933,15 @@ local function main()
     -- A pocket in the drive takes the disk label as its computer label
     pcall(drv.setDiskLabel, "Pocket: " .. name)
 
-    db.remotes[name] = { key = sec.toHex(key) }
+    -- New pockets may only take orders until you give them more; a pocket
+    -- paired again keeps what it had
+    local old = db.remotes[name]
+    local perms = old and old.perms or (not old and { orders = true }) or nil
+    db.remotes[name] = { key = sec.toHex(key), perms = perms }
     forgetDevice(name)
     save()
     secEvent("warn", "Pocket '" .. name .. "' paired")
-    return "Pocket '" .. name .. "' paired. Take it out and reboot it."
+    return "Pocket '" .. name .. "' paired (" .. (old and "permissions kept" or "Orders only - change in Devices") .. "). Reboot it."
   end
 
   -------------------------------------------------------------------------
@@ -1099,6 +1117,39 @@ local function main()
         { text = isPocket and "Revoke: the pocket stops working at once."
             or "New disk: pairs it again with a floppy disk.", fg = colors.lightGray },
       }
+
+      -- Pockets: permissions, switched on the fly (the pocket gets them with
+      -- its next snapshot, sent right away)
+      if isPocket then
+        rows[#rows + 1] = { text = "" }
+        rows[#rows + 1] = { text = entry.perms and "PERMISSIONS (click to switch)"
+          or "PERMISSIONS: full access (paired before permissions)", fg = colors.yellow }
+        for _, p in ipairs(menu.PERMS) do
+          local on = entry.perms == nil or entry.perms[p] == true
+          rows[#rows + 1] = {
+            cols = { { t = (on and "[x] " or "[ ] ") .. menu.PERM_LABEL[p], w = 18 },
+                     { t = menu.PERM_HELP[p], rest = true } },
+            fg = on and colors.white or colors.gray,
+            onClick = function()
+              -- First change on an old pocket: start from "everything"
+              if not entry.perms then
+                entry.perms = {}
+                for _, q in ipairs(menu.PERMS) do entry.perms[q] = true end
+              end
+              entry.perms[p] = not on or nil
+              save()
+              if remoteOnline(name) then sendSnapshot(name) end
+              local list = {}
+              for _, q in ipairs(menu.PERMS) do
+                if entry.perms[q] then list[#list + 1] = menu.PERM_LABEL[q] end
+              end
+              secEvent("warn", "Permissions of pocket '" .. name .. "': "
+                .. (#list > 0 and table.concat(list, ", ") or "none"))
+              ui.status = menu.PERM_LABEL[p] .. (on and " removed" or " allowed")
+            end,
+          }
+        end
+      end
 
       local toolbar = { { "< Back", ui.popScreen } }
       if entry.key then

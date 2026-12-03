@@ -172,6 +172,41 @@ end
 local A = {}
 M.actions = A
 
+-- Pocket permissions. Each action needs one; the controller enforces them,
+-- the pocket UI only hides what it may not do.
+M.PERMS = { "orders", "open", "catalog", "setup" }
+M.PERM_LABEL = {
+  orders  = "Orders",        -- take orders, change their status
+  open    = "Open / Close",  -- open and close boards, terminals, kitchens
+  catalog = "Catalog",       -- items, prices, sold out, what boards show
+  setup   = "Setup",         -- texts, footers, forget devices, reset orders
+}
+M.PERM_HELP = {
+  orders  = "take orders, change their status",
+  open    = "open and close boards",
+  catalog = "items, prices, sold out, what shows",
+  setup   = "texts, footers, forget, reset orders",
+}
+M.ACTION_PERM = {
+  placeOrder = "orders", finishOrder = "orders", setOrderStatus = "orders",
+  clearHistory = "orders",
+  setClosed = "open", setAllClosed = "open",
+  addSection = "catalog", renameSection = "catalog", moveSection = "catalog",
+  deleteSection = "catalog", addItem = "catalog", setItem = "catalog",
+  moveItem = "catalog", deleteItem = "catalog",
+  showSection = "catalog", moveDisplaySection = "catalog", setHidden = "catalog",
+  setGlobal = "setup", setSubtitle = "setup", setFooter = "setup", forget = "setup",
+  resetOrders = "setup",
+}
+
+-- `perms` nil = everything (the controller, and pockets paired before
+-- permissions existed). Unknown actions are never allowed with perms.
+function M.allowed(perms, action)
+  if perms == nil then return true end
+  local p = M.ACTION_PERM[action]
+  return p ~= nil and type(perms) == "table" and perms[p] == true
+end
+
 function A.setClosed(db, a)
   local d, err = getDisplay(db, a.name)
   if not d then return false, err end
@@ -356,6 +391,9 @@ end
 --   unlock(ui)      blocks until unlocked (shows its own screen)
 --   statusBar()     warning text for the bottom line, or nil
 --   homeRows(ui)     extra dashboard entries: { {label, info, fg, onClick}, ... }
+--   perms()          pockets: { orders, open, catalog, setup = true/false },
+--                    or nil for everything (see M.PERMS); hides what is not
+--                    allowed (the controller enforces it)
 --   settingsRows(ui) extra rows on the Setup screen
 --
 -- A screen is { build = function(db) return view or nil end, scroll = n }.
@@ -521,8 +559,25 @@ function M.newUI(store, opts)
     end
   end
 
+  -- Permissions (pockets): opts.perms() -> table, or nil for everything
+  local function perms() return opts.perms and opts.perms() or nil end
+  local function can(p)
+    local t = perms()
+    return t == nil or t[p] == true
+  end
+  -- For buttons and fields: false (and a status message) without the right
+  local function need(p)
+    if can(p) then return true end
+    ui.status = "No permission: " .. (M.PERM_LABEL[p] or p)
+    return false
+  end
+
   -- Run an action through the store; failures go to the status line
   local function act(action, args)
+    if not M.allowed(perms(), action) then
+      ui.status = "No permission: " .. (M.PERM_LABEL[M.ACTION_PERM[action]] or action)
+      return false
+    end
     local ok, err = store.run(action, args)
     if not ok then ui.status = err or "Failed" end
     return ok
@@ -635,9 +690,9 @@ function M.newUI(store, opts)
           fg = not paired and colors.red or not on and colors.gray
             or (d.closed and colors.orange or colors.white),
           onClick = function() pushScreen(displayScreen(name)) end,
-          buttons = { { d.closed and "Open" or "Close", function()
+          buttons = can("open") and { { d.closed and "Open" or "Close", function()
             act("setClosed", { name = name, closed = not d.closed })
-          end } },
+          end } } or nil,
         }
         if NARROW then
           -- name with its button, then the details below it
@@ -658,11 +713,11 @@ function M.newUI(store, opts)
       end
       return {
         title = "Menu boards & terminals",
-        toolbar = {
+        toolbar = can("open") and {
           { "< Back", popScreen },
           { "Close all", function() act("setAllClosed", { closed = true }) end, colors.red },
           { "Open all", function() act("setAllClosed", { closed = false }) end, colors.green },
-        },
+        } or { { "< Back", popScreen } },
         rows = rows,
         help = "Click one to edit what it shows",
       }
@@ -678,7 +733,7 @@ function M.newUI(store, opts)
           { fg = fg or colors.yellow, onClick = open })
       end
       local orders = store.getOrders and store.getOrders()
-      if orders then
+      if orders and can("orders") then
         local n, ready = #orders.open, 0
         for _, o in ipairs(orders.open) do
           if o.status == "ready" then ready = ready + 1 end
@@ -701,16 +756,21 @@ function M.newUI(store, opts)
       if kitchens > 0 then info = info .. ", " .. kitchens .. " kitchen" end
       if problems > 0 then info = info .. ", " .. problems .. " offline" end
       if closed > 0 then info = info .. ", " .. closed .. " closed" end
-      entry("Menu boards & terminals", info, problems > 0 and colors.red or nil,
-        function() pushScreen(displaysScreen()) end)
-      local items = 0
-      for _, s in ipairs(db.sections) do items = items + #s.items end
-      entry("Catalog", #db.sections .. " sections, " .. items .. " items", nil,
-        function() pushScreen(catalogScreen()) end)
+      if can("open") or can("catalog") or can("setup") then
+        entry("Menu boards & terminals", info, problems > 0 and colors.red or nil,
+          function() pushScreen(displaysScreen()) end)
+      end
+      if can("catalog") then
+        local items = 0
+        for _, s in ipairs(db.sections) do items = items + #s.items end
+        entry("Catalog", #db.sections .. " sections, " .. items .. " items", nil,
+          function() pushScreen(catalogScreen()) end)
+      end
       for _, r in ipairs(extra(opts.homeRows)) do
         entry(r.label, r.info, r.fg, r.onClick)
       end
-      entry("Setup", "texts, page time, ...", nil,
+      -- Setup always opens (the pocket's Quit is there); fields need "setup"
+      entry("Setup", can("setup") and "texts, page time, ..." or "view only", nil,
         function() pushScreen(settingsScreen()) end)
       -- A blank line between entries, when there is room for it
       local lines = 0
@@ -723,10 +783,10 @@ function M.newUI(store, opts)
       end
       return {
         title = opts.title,
-        toolbar = {
+        toolbar = can("open") and {
           { "Close all", function() act("setAllClosed", { closed = true }) end, colors.red },
           { "Open all", function() act("setAllClosed", { closed = false }) end, colors.green },
-        },
+        } or {},
         rows = rows,
         help = "Click a section to open it",
       }
@@ -750,6 +810,7 @@ function M.newUI(store, opts)
             end, d.closed and colors.red or colors.green },
             { "Orders", function() pushScreen(ordersScreen()) end },
             { "Forget", function()
+              if not need("setup") then return end
               if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
                 popScreen()
               end
@@ -781,6 +842,7 @@ function M.newUI(store, opts)
             end, d.closed and colors.red or colors.green },
             { "Orders", function() pushScreen(ordersScreen()) end },
             { "Forget", function()
+              if not need("setup") then return end
               if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
                 popScreen()
               end
@@ -841,10 +903,12 @@ function M.newUI(store, opts)
             act("setClosed", { name = name, closed = not d.closed })
           end, d.closed and colors.red or colors.green },
           { "Footer", function()
+            if not need("setup") then return end
             act("setFooter", { name = name, footer = prompt("Footer (empty=default)", d.footer or "") })
           end },
         }, {
           { "Forget", function()
+            if not need("setup") then return end
             if confirm("Forget '" .. name .. "'") and act("forget", { name = name }) then
               popScreen()
             end
@@ -1026,12 +1090,14 @@ function M.newUI(store, opts)
       local function shown(v) return (v and v ~= "") and v or "(empty)" end
       local function textField(label, key, required)
         append(rows, field(label .. ":", shown(g[key]), 14, { onClick = function()
+          if not need("setup") then return end
           local v = prompt(label, g[key] or "")
           if v ~= "" or not required then act("setGlobal", { key = key, value = v }) end
         end }, colors.yellow))
       end
       local function subtitleField(n)
         append(rows, field("Subtitle " .. n .. ":", shown(g.subtitle[n]), 14, { onClick = function()
+          if not need("setup") then return end
           act("setSubtitle", { n = n, text = prompt("Subtitle " .. n, g.subtitle[n] or "") })
         end }, colors.yellow))
       end
@@ -1040,6 +1106,7 @@ function M.newUI(store, opts)
       textField("Footer", "footer")
       textField("Currency", "currency", true)
       append(rows, field("Page time:", g.rotateSeconds .. " s", 14, { onClick = function()
+        if not need("setup") then return end
         local v = promptNumber("Seconds per page", g.rotateSeconds, 1)
         if v then act("setGlobal", { key = "rotateSeconds", value = v }) end
       end }, colors.yellow))
@@ -1160,11 +1227,13 @@ function M.newUI(store, opts)
         toolbar = {
           { "< Back", popScreen },
           { "Clear history", function()
+            if not need("orders") then return end
             if confirm("Clear the order history") and act("clearHistory", {}) then
               ui.status = "History cleared"
             end
           end },
           { "Reset all", function()
+            if not need("setup") then return end
             if confirm("Discard ALL orders (open too) and start again at #1")
                 and act("resetOrders", {}) then
               ui.status = "All orders discarded - next order is #1"

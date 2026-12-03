@@ -267,6 +267,8 @@ end
 
 ui = menu.newUI(store, {
   title = "McDisplay",
+  -- What this pocket may do, as the controller says (it also enforces it)
+  perms = function() return snap and type(snap.perms) == "table" and snap.perms or nil end,
   sec = sec,
   idleSeconds = IDLE_LOCK,
   unlock = unlock,
