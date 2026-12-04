@@ -485,9 +485,10 @@ local function itemRowsFor(k) return math.ceil(FONT_ITEM.height * k / 3) end
 -- Rows of the red section title bar for title scale ts: 1x 3, 2x 6
 local function barRowsFor(ts) return math.ceil((FONT_TITLE.height * ts + 2) / 3) end
 
--- From 2x on, the currency is drawn in the item font (if it has glyphs for it)
+-- The currency is drawn in the item font at the size of the price digits
+-- (if the font has glyphs for it; otherwise as small text)
 local function currencyInFont(k)
-  if k < 2 then return false end
+  if k < 1 then return false end
   for i = 1, #VIEW.currency do
     if not findGlyph(FONT_ITEM, VIEW.currency:sub(i, i)) then return false end
   end
@@ -497,7 +498,7 @@ end
 -- Width in cells of the currency part in front of a price
 local function currencyCells(k)
   if currencyInFont(k) then
-    return math.ceil((textWidth(FONT_ITEM, VIEW.currency, k - 1) + k) / 2)
+    return math.ceil((textWidth(FONT_ITEM, VIEW.currency, k) + k) / 2)
   end
   return #VIEW.currency
 end
@@ -598,9 +599,8 @@ end
 -- Menu items: one line of large text at scale k, 1 blank row between.
 --   ITEM NAME [NEW] . . . . . . $4.99
 ---------------------------------------------------------------------------
-
--- Large price, right-aligned so its last cell is `rightCol`. At 1x the
--- currency symbol is drawn small, superscript-style.
+-- Large price, right-aligned so its last cell is `rightCol`. The currency
+-- symbol is as big as the digits (small text only without a glyph for it).
 -- Returns the column where the price starts.
 local function drawPriceRight(value, rightCol, row, k)
   local num = string.format("%.2f", value)
@@ -609,7 +609,7 @@ local function drawPriceRight(value, rightCol, row, k)
   -- The diamond currency (character 4) is drawn in diamond blue
   local curC = VIEW.currency == "\4" and colors.lightBlue or C_GOLD
   if currencyInFont(k) then
-    drawText(FONT_ITEM, VIEW.currency, cellX(curCol), cellY(row), curC, k - 1)
+    drawText(FONT_ITEM, VIEW.currency, cellX(curCol), cellY(row), curC, k)
   else
     text(curCol, row, VIEW.currency, curC)
   end
