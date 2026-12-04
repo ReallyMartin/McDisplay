@@ -297,15 +297,45 @@ local function main()
   -- (volume 3 is the most Minecraft allows); more speakers cover more.
   -- If a speaker can't play it, two note-block bells instead; the second
   -- note comes from a timer (the network loop must never sleep).
+  -- The sound is set in Setup (db.global.orderSound: a Minecraft sound id,
+  -- "" = off, nil = the default bell)
   local ORDER_SOUND = "minecraft:block.bell.use"
+  local SOUND_PRESETS = {
+    { "Village bell", "minecraft:block.bell.use" },
+    { "Chime", "minecraft:block.note_block.chime" },
+    { "Note block bell", "minecraft:block.note_block.bell" },
+    { "XP ding", "minecraft:entity.experience_orb.pickup" },
+    { "Level up", "minecraft:entity.player.levelup" },
+    { "Amethyst", "minecraft:block.amethyst_block.chime" },
+    { "Anvil", "minecraft:block.anvil.land" },
+    { "Off", "" },
+  }
+  local function orderSound()
+    local s = db.global.orderSound
+    if type(s) ~= "string" then return ORDER_SOUND end
+    return s
+  end
+  local function soundLabel(s)
+    for _, p in ipairs(SOUND_PRESETS) do
+      if p[2] == s then return p[1] end
+    end
+    return s   -- a custom sound id
+  end
+  local function validSound(s)
+    return type(s) == "string" and #s <= 64 and s:match("^[%w_%.:/%-]+$") ~= nil
+  end
+
   local chimeTimer
   local function speakers() return { peripheral.find("speaker") } end
   local secondNote = {}   -- speakers that got the fallback's first note
+  -- Returns the number of speakers (0 also when the sound is off)
   local function chime()
+    local sound = orderSound()
+    if sound == "" then return 0 end
     local list = speakers()
     secondNote = {}
     for _, sp in ipairs(list) do
-      local ok, played = pcall(sp.playSound, ORDER_SOUND, 3, 1)
+      local ok, played = pcall(sp.playSound, sound, 3, 1)
       if not (ok and played) then
         pcall(sp.playNote, "bell", 3, 16)
         secondNote[#secondNote + 1] = sp
@@ -1628,10 +1658,33 @@ local function main()
           secEvent("warn", "Admin password changed")
           u.status = "Password changed"
         end },
+        { text = "Order sound: " .. soundLabel(orderSound()), fg = colors.yellow, onClick = function()
+          -- Next preset (a custom sound goes back to the first), played at once
+          local cur, nextI = orderSound(), 1
+          for i, p in ipairs(SOUND_PRESETS) do
+            if p[2] == cur then nextI = i % #SOUND_PRESETS + 1 end
+          end
+          db.global.orderSound = SOUND_PRESETS[nextI][2]
+          save()
+          local n = chime()
+          u.status = "Order sound: " .. SOUND_PRESETS[nextI][1]
+            .. (orderSound() ~= "" and n == 0 and " (no speaker attached)" or "")
+        end },
+        { text = "  Custom sound id...", fg = colors.lightGray, onClick = function()
+          local cur = orderSound()
+          local s = u.prompt("Sound id", cur ~= "" and cur or ORDER_SOUND)
+          if s == "" or s == cur then u.status = "Not changed"; return end
+          if not validSound(s) then u.status = "Not a sound id (like minecraft:block.bell.use)"; return end
+          db.global.orderSound = s
+          save()
+          chime()
+          u.status = "Order sound: " .. s
+        end },
         { text = (function()
             local n = #speakers()
-            return "Test order sound (" .. (n == 0 and "no speaker" or (n .. " speaker" .. (n > 1 and "s" or ""))) .. ")"
-          end)(), fg = colors.yellow, onClick = function()
+            return "  Test order sound (" .. (n == 0 and "no speaker" or (n .. " speaker" .. (n > 1 and "s" or ""))) .. ")"
+          end)(), fg = colors.lightGray, onClick = function()
+          if orderSound() == "" then u.status = "The order sound is off"; return end
           local n = chime()
           u.status = n == 0 and "No speaker attached (side or wired modem)"
             or ("Rang on " .. n .. " speaker" .. (n > 1 and "s" or "") .. " - each reaches ~48 blocks")
