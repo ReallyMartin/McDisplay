@@ -368,6 +368,8 @@ local ITEM_SRC = { -- rows separated by spaces, "1" = pixel
   ["/"]="001 001 010 100 100", ["("]="01 10 10 10 01", [")"]="10 01 01 01 10",
   ["%"]="101 001 010 100 101", ["&"]="0110 1001 0110 1010 0101",
   ["$"]="011 110 010 011 110",
+  -- the diamond currency icon (character 4, see mcmenu.DIAMOND)
+  ["\4"]="00100 01110 11111 01110 00100",
 }
 
 -- Normalize both sources into { rows = {"0101", ...}, w = width }
@@ -604,10 +606,12 @@ local function drawPriceRight(value, rightCol, row, k)
   local num = string.format("%.2f", value)
   local numCol = rightCol - numberCells(value, k) + 1
   local curCol = numCol - currencyCells(k)
+  -- The diamond currency (character 4) is drawn in diamond blue
+  local curC = VIEW.currency == "\4" and colors.lightBlue or C_GOLD
   if currencyInFont(k) then
-    drawText(FONT_ITEM, VIEW.currency, cellX(curCol), cellY(row), C_GOLD, k - 1)
+    drawText(FONT_ITEM, VIEW.currency, cellX(curCol), cellY(row), curC, k - 1)
   else
-    text(curCol, row, VIEW.currency, C_GOLD)
+    text(curCol, row, VIEW.currency, curC)
   end
   drawText(FONT_ITEM, num, cellX(numCol), cellY(row), C_GOLD, k)
   return curCol

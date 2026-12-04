@@ -73,6 +73,10 @@ function M.showsMenu(d) return d ~= nil and not M.isStatusBoard(d) and not M.isK
 M.ORDER_STATUS = { open = "RECEIVED", preparing = "PREPARING", ready = "READY" }
 M.NEXT_STATUS  = { open = "preparing", preparing = "ready" }
 
+-- Currency "diamond": stored as character 4, which the ComputerCraft font
+-- draws as a diamond; the menu board and kiosk draw it in light blue
+M.DIAMOND = "\4"
+
 function M.money(db, v)
   return db.global.currency .. string.format("%.2f", v or 0)
 end
@@ -444,7 +448,7 @@ end
 local GLOBAL_CHECKS = {
   title         = function(v) return isText(v, 40) end,
   footer        = function(v) return isText(v, 200, true) end,
-  currency      = function(v) return isText(v, 3) end,
+  currency      = function(v) return v == M.DIAMOND or isText(v, 3) end,
   closedText    = function(v) return isText(v, 60, true) end,
   closedSubtext = function(v) return isText(v, 60, true) end,
   rotateSeconds = function(v) return isNumber(v, 1, 600) end,
@@ -1301,7 +1305,14 @@ function M.newUI(store, opts)
       textField("Title", "title", true)
       subtitleField(1); subtitleField(2); subtitleField(3)
       textField("Footer", "footer")
-      textField("Currency", "currency", true)
+      -- Currency: up to 3 characters, or "diamond" for the diamond icon
+      append(rows, field("Currency:", g.currency == M.DIAMOND and (M.DIAMOND .. " (diamonds)")
+          or shown(g.currency), 14, { onClick = function()
+        if not need("setup") then return end
+        local v = prompt("Currency (or diamond)", g.currency == M.DIAMOND and "diamond" or g.currency or "")
+        if v:lower() == "diamond" or v:lower() == "diamonds" then v = M.DIAMOND end
+        if v ~= "" then act("setGlobal", { key = "currency", value = v }) end
+      end }, colors.yellow))
       append(rows, field("Page time:", g.rotateSeconds .. " s", 14, { onClick = function()
         if not need("setup") then return end
         local v = promptNumber("Seconds per page", g.rotateSeconds, 1)

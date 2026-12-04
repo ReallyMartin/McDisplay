@@ -252,8 +252,25 @@ local function fill(x, y, w, h, bg)
   end
 end
 
+local C_DIAMOND = colors.lightBlue
+
+-- Colour -> blit hex digit (colors.toBlit is missing in older versions)
+local function blitHex(c)
+  local i = 0
+  while c > 1 do c, i = c / 2, i + 1 end
+  return ("0123456789abcdef"):sub(i + 1, i + 1)
+end
+
 local function text(x, y, s, fg, bg)
   mon.setCursorPos(x, y)
+  if s:find("\4", 1, true) then
+    -- The diamond currency icon (character 4) in diamond blue
+    local f, d = blitHex(fg), blitHex(C_DIAMOND)
+    local fgs = {}
+    for i = 1, #s do fgs[i] = s:byte(i) == 4 and d or f end
+    mon.blit(s, table.concat(fgs), blitHex(bg):rep(#s))
+    return
+  end
   mon.setTextColor(fg)
   mon.setBackgroundColor(bg)
   mon.write(s)
